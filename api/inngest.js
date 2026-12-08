@@ -92,6 +92,20 @@ function getChapterImagePrompt(chap, subIndex, fallbackPrompt) {
   return fallbackPrompt;
 }
 
+// Parallel to getChapterImagePrompt, same subIndex — a short, factual
+// location/time-of-day/weather phrase the outline is asked to keep
+// IDENTICAL (copied verbatim) across images that depict one continuous
+// scene, so the setting can't silently drift the way free prose in
+// imagePrompts alone kept drifting (confirmed on a real order: two images
+// of the same moment showed a snowy field, then a flowery summer meadow).
+// Returns '' for any outline cached before this field existed, so older
+// in-flight orders just fall back to no explicit setting line rather than
+// erroring.
+function getChapterImageSetting(chap, subIndex) {
+  if (!chap || !Array.isArray(chap.imageSettings) || chap.imageSettings.length === 0) return '';
+  return chap.imageSettings[subIndex] || chap.imageSettings[0] || '';
+}
+
 // The intake form's raw hairLength values ("crew cut", "to the shoulders",
 // etc.) fed straight into a prompt as "to the shoulders, straight, blonde
 // hair" read awkwardly — the length modifier sits three words away from
@@ -267,7 +281,7 @@ const generateStoryOrder = inngest.createFunction(
           const existingUrls = await getIllustrationsFromRedis(storyId);
           const referenceBytes = await getOrCreateCharacterReference(storyId, promptCtx.referencePrompt, promptCtx.fallbackReferencePrompt);
           const companionBytes = await getOrCreateCompanionReference(storyId, childData.friend);
-          const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, freshOutline[0]?.inventedCreatureCompanion, 'inventedCreature');
+          const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, freshOutline[0]?.inventedCreatureCompanion, 'inventedCreature', referenceBytes);
           let coverUrl = existingUrls['0-0'];
           if (coverUrl) {
             console.log(`Cover reused from preview: ${coverUrl.slice(0, 60)}`);
@@ -528,7 +542,7 @@ const generateStoryOrder = inngest.createFunction(
           const fallbackReferencePrompt = `${getReferenceSheetStyle(age)} The main character is ${charDesc}.`;
           const referenceBytes = await getOrCreateCharacterReference(storyId, referencePrompt, fallbackReferencePrompt);
           const companionBytes = await getOrCreateCompanionReference(storyId, friend);
-          const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature');
+          const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature', referenceBytes);
 
           for (const key of keys) {
             const [ciStr, subStr] = key.split('-');
@@ -536,8 +550,12 @@ const generateStoryOrder = inngest.createFunction(
             const sub = Number(subStr);
             const chap = freshOutline[ci];
             const promptText = getChapterImagePrompt(chap, sub, `${name} on an adventure in ${city}`);
+            // Deterministic setting injection — see getChapterImageSetting's
+            // comment for why this can't just rely on imagePrompts' own prose.
+            const imageSetting = getChapterImageSetting(chap, sub);
+            const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
             const isCover = key === '0-0';
-            const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+            const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
 
             if (isCover && existingUrls['0-0']) {
               result['0-0'] = existingUrls['0-0'];
@@ -546,7 +564,7 @@ const generateStoryOrder = inngest.createFunction(
             }
 
             try {
-              const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+              const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
               const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes);
 
               const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, {
@@ -908,7 +926,11 @@ const generatePreviewChapters = inngest.createFunction(
         : `${baseStyle} Detailed, dramatic, cinematic energy. ${genreVisual}`;
       const chap = outline[0];
       const promptText = getChapterImagePrompt(chap, 0, `${name} leaning forward mid-step, caught in a moment of discovery in ${city}`);
-      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
+      // Deterministic setting injection — see getChapterImageSetting's
+      // comment for why this can't just rely on imagePrompts' own prose.
+      const imageSetting = getChapterImageSetting(chap, 0);
+      const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
+      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
       try {
         // Same private-reference pattern as the full order — see getOrCreateCharacterReference.
         // This reference (and, once generated, the cover itself) both survive on their own
@@ -920,8 +942,8 @@ const generatePreviewChapters = inngest.createFunction(
         const fallbackReferencePrompt = `${getReferenceSheetStyle(age)} The main character is ${charDesc}.`;
         const referenceBytes = await getOrCreateCharacterReference(storyId, referencePrompt, fallbackReferencePrompt);
         const companionBytes = await getOrCreateCompanionReference(storyId, friend);
-        const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature');
-        const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
+        const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature', referenceBytes);
+        const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
         const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes);
         const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, {
           access: 'public',
@@ -1349,7 +1371,8 @@ Return ONLY a valid JSON array of EXACTLY ${tier.chapCount} objects. Each object
 - "title": chapter title WITHOUT chapter number (4-6 words, evocative e.g. "The Day Everything Changed")
 - "carriesForward": one sentence naming the specific problem, goal, question, or emotion carried over from the previous chapter that drives this chapter's events (for Chapter 1, describe the everyday-world hook that pulls the reader in instead)
 - "summary": 2-3 sentence summary of what happens, written so it clearly follows from "carriesForward" rather than starting a fresh, disconnected scene
-- "imagePrompts": an array of EXACTLY ${tier.imagesPerChap} one-sentence description(s) of key visual moments in this chapter${tier.imagesPerChap > 1 ? ` — prefer genuinely DIFFERENT beats from this chapter's events (e.g. an early moment, a middle moment, a later moment) over minor variations of one pose` : ''}. Every single one must describe something that actually happens in THIS chapter's own events, grounded in its summary above — never a scene from a later chapter, a preview of an adventure still to come, or generic adventure/magical imagery invented just to fill a slot. If this chapter's real events don't contain ${tier.imagesPerChap} genuinely distinct visual beats (a short, quiet chapter early in the book, say, before the adventure has ignited), it's better to show two different moments or angles of the SAME real event than to invent something that isn't actually in the chapter. When two of this chapter's images depict different beats of what is really one continuous scene (the same characters, the same conversation or magical event, only seconds or minutes apart), each one must explicitly restate the exact same specific location and time of day — never let the setting silently drift between them (e.g., one description set "on her bedroom nightstand at night" and the next quietly becoming an outdoor meadow) just because a different backdrop seems more striking for that one image alone. Each one written as ${name} actively mid-action or mid-discovery (leaning forward, reaching, running, pointing, reacting) with a clear direction of gaze — never ${name} simply standing, posing, or smiling at the viewer. Describe ONLY ${name} and the setting/action — never write any other person (friends, siblings, classmates, a teacher, etc.) into this visual description, even if they're part of this chapter's events. If a moment involves someone else, frame it as ${name}'s own reaction or action in response to them (what ${name} is doing, reaching for, looking at) rather than describing that other person's presence, face, or appearance — an illustrator cannot draw a real person's likeness from a chapter summary alone. This also means avoiding any action that requires a second body in frame even without naming or describing one — a high five, a hug, holding hands, walking arm in arm, sitting shoulder to shoulder, and similar two-person contact all imply someone else is physically there to be drawn. Describe ${name}'s own gesture or expression alone instead (reaching a hand out, a wide smile, a relieved exhale) — if the moment truly only makes sense with two people pictured together, pick a different beat from the chapter instead.
+- "imagePrompts": an array of EXACTLY ${tier.imagesPerChap} one-sentence description(s) of key visual moments in this chapter${tier.imagesPerChap > 1 ? ` — prefer genuinely DIFFERENT beats from this chapter's events (e.g. an early moment, a middle moment, a later moment) over minor variations of one pose` : ''}. Every single one must describe something that actually happens in THIS chapter's own events, grounded in its summary above — never a scene from a later chapter, a preview of an adventure still to come, or generic adventure/magical imagery invented just to fill a slot. If this chapter's real events don't contain ${tier.imagesPerChap} genuinely distinct visual beats (a short, quiet chapter early in the book, say, before the adventure has ignited), it's better to show two different moments or angles of the SAME real event than to invent something that isn't actually in the chapter. Each one written as ${name} actively mid-action or mid-discovery (leaning forward, reaching, running, pointing, reacting) with a clear direction of gaze — never ${name} simply standing, posing, or smiling at the viewer. Describe ONLY ${name} and the setting/action — never write any other person (friends, siblings, classmates, a teacher, etc.) into this visual description, even if they're part of this chapter's events. If a moment involves someone else, frame it as ${name}'s own reaction or action in response to them (what ${name} is doing, reaching for, looking at) rather than describing that other person's presence, face, or appearance — an illustrator cannot draw a real person's likeness from a chapter summary alone. This also means avoiding any action that requires a second body in frame even without naming or describing one — a high five, a hug, holding hands, walking arm in arm, sitting shoulder to shoulder, and similar two-person contact all imply someone else is physically there to be drawn. Describe ${name}'s own gesture or expression alone instead (reaching a hand out, a wide smile, a relieved exhale) — if the moment truly only makes sense with two people pictured together, pick a different beat from the chapter instead.
+- "imageSettings": an array of EXACTLY ${tier.imagesPerChap} short phrases, one per imagePrompt in the same order — each naming that image's specific physical location, time of day, and weather/season (e.g. "the snowy field behind school, late winter afternoon, overcast" or "Julianna's kitchen, morning, warm indoor light"). CRITICAL: when two or more of this chapter's images depict beats of what is really one continuous scene (the same characters, the same conversation or magical event, only seconds or minutes apart), their imageSettings entries must be the EXACT SAME STRING, copied verbatim — not just similar wording. Only use a different imageSettings string when the story has genuinely moved to a different place or time (a real scene change, a time skip). This is a separate, short, factual phrase — not a restatement of the action in imagePrompts.
 
 The Chapter 1 object only must ALSO include:
 - "bookSubtitle": a short, distinctive 2-4 word title capturing THIS story's specific invented adventure or hook (e.g. "Balloon Blaster," "The Whispering Woods," "Rocket to the Stars") — it becomes the book's title as "${name} and the [bookSubtitle]." It must be specific to what actually happens in this story, never a generic phrase like "Big Adventure" and never just a restatement of the milestone (${milestone}).
@@ -1631,14 +1654,24 @@ function buildCharacterParts(referenceBytes, scene, companionBytes, inventedComp
   const parts = [
     { inlineData: { mimeType: "image/png", data: referenceBytes.toString("base64") } },
   ];
-  const companions = [companionBytes, inventedCompanionBytes].filter(Boolean);
+  // isScaleReference flags inventedCompanionBytes specifically — its reference
+  // sheet shows the main character standing beside the creature (see
+  // getOrCreateCompanionReference), so the instruction for that slot has to
+  // explain that incidental figure rather than let Gemini treat it as a
+  // second likeness to draw from or a cue to add a second main character.
+  const companions = [
+    companionBytes && { bytes: companionBytes, isScaleReference: false },
+    inventedCompanionBytes && { bytes: inventedCompanionBytes, isScaleReference: true },
+  ].filter(Boolean);
   if (companions.length > 0) {
-    companions.forEach((bytes) => {
-      parts.push({ inlineData: { mimeType: "image/png", data: bytes.toString("base64") } });
+    companions.forEach((c) => {
+      parts.push({ inlineData: { mimeType: "image/png", data: c.bytes.toString("base64") } });
     });
     const ordinals = ['SECOND', 'THIRD'];
-    const companionLines = companions.map((_, i) =>
-      `The ${ordinals[i]} reference image shows the SAME companion creature/animal — keep its species, coloring, size, and markings identical to that reference, never substituting a different kind of creature or animal.`
+    const companionLines = companions.map((c, i) =>
+      c.isScaleReference
+        ? `The ${ordinals[i]} reference image shows the main character standing beside the SAME companion creature, included ONLY to establish that creature's correct size relative to the character — keep the creature's species, coloring, markings, and its scale relative to the character identical to how it appears there, never larger or smaller. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
+        : `The ${ordinals[i]} reference image shows the SAME companion creature/animal — keep its species, coloring, size, and markings identical to that reference, never substituting a different kind of creature or animal.`
     ).join(' ');
     parts.push({ text: `The FIRST reference image shows the SAME main character — keep their hair, eyes, face, and outfit identical. ${companionLines} New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never any reference image itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing any of them. All reference images are for likeness guidance only and must not appear anywhere in the output image.` });
   } else {
@@ -1881,9 +1914,19 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       const promptText = TWO_PERSON_CONTACT_RE.test(rawPromptText)
         ? `${name} smiling warmly, caught in a quiet, happy moment alone`
         : rawPromptText;
+      // Deterministic setting injection — don't rely on imagePrompts' own
+      // prose to stay consistent across images of one continuous scene
+      // (confirmed unreliable on a real order: free text alone kept
+      // drifting from a snowy field to a flowery meadow mid-scene). The
+      // outline is asked to repeat the EXACT SAME imageSettings string for
+      // such images, so appending it here verbatim gives every image in
+      // that scene an identical, code-enforced anchor instead of hoping
+      // two separate prose descriptions happen to agree.
+      const imageSetting = getChapterImageSetting(chap, sub);
+      const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
       const isCover = key === '0-0';
-      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
-      const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. Setting: ${city}, ${region}. No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+      const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
       return { scenePrompt, fallbackScenePrompt, isCover };
     },
   };
@@ -1969,7 +2012,17 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
 // — see isCreatureDevice in pickStoryVarietyLines). A story can have both at
 // once; each gets its own Redis key and blob path so generating one never
 // overwrites the other.
-async function getOrCreateCompanionReference(storyId, description, kind = 'companion') {
+// mainCharacterReferenceBytes (inventedCreature only): when supplied, the
+// reference sheet shows the main character standing beside the creature
+// instead of the creature alone, so scale is established visually rather
+// than only asserted in text. Confirmed necessary on a real order: a
+// text-only size claim ("no taller than a housecat") kept losing to
+// Gemini's own instincts for a climactic scene — the creature grew from
+// dog-sized to full-horse-sized by the story's end despite the size being
+// restated in the prompt every single time. Not applied to the registered
+// companion, which hasn't shown this failure and doesn't usually carry an
+// unusual explicit size claim the way an invented creature's description does.
+async function getOrCreateCompanionReference(storyId, description, kind = 'companion', mainCharacterReferenceBytes) {
   if (!description || description === 'none') return null;
   const isInvented = kind === 'inventedCreature';
   const redisKey = isInvented ? `inventedcreatureref:${storyId}` : `companionref:${storyId}`;
@@ -1985,8 +2038,13 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
     }
   }
   try {
-    const prompt = `Pixar-style 3D glossy render, high production quality, warm and friendly. The ${isInvented ? 'creature' : 'companion'} is: ${description}.\n\n${isInvented ? 'Creature' : 'Companion'} reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, clear view, plain neutral background. No scene, no other characters, no text or labels in the image.`;
-    const gen = await callGeminiImage([{ text: prompt }], { aspectRatio: "3:4", imageSize: "2K" });
+    const parts = (isInvented && mainCharacterReferenceBytes)
+      ? [
+          { inlineData: { mimeType: "image/png", data: mainCharacterReferenceBytes.toString("base64") } },
+          { text: `The attached reference image shows the main character — keep their exact likeness (hair, eyes, face, outfit) identical. Draw a reference sheet showing that SAME character standing beside a NEW creature: ${description}. The creature's size must be clearly accurate relative to the character standing beside it — this image exists specifically to establish that relative scale, so do not draw the creature larger or more imposing than the description calls for just because it looks more striking. Pixar-style 3D glossy render, high production quality, warm and friendly, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body view of both, front-facing, plain neutral background, no additional scene, no action, no text or labels in the image.` },
+        ]
+      : [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. The ${isInvented ? 'creature' : 'companion'} is: ${description}.\n\n${isInvented ? 'Creature' : 'Companion'} reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, clear view, plain neutral background. No scene, no other characters, no text or labels in the image.` }];
+    const gen = await callGeminiImage(parts, { aspectRatio: "3:4", imageSize: "2K" });
     const blob = await put(`illustrations/${storyId}/${blobName}`, gen.bytes, {
       access: 'public',
       contentType: 'image/png'

@@ -90,7 +90,7 @@ module.exports = async function handler(req, res) {
       const promptCtx = buildIllustrationPromptContext(childData, outline, tier);
       const referenceBytes = await getOrCreateCharacterReference(storyId, promptCtx.referencePrompt);
       const companionBytes = await getOrCreateCompanionReference(storyId, childData.friend);
-      const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, outline[0]?.inventedCreatureCompanion, 'inventedCreature');
+      const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, outline[0]?.inventedCreatureCompanion, 'inventedCreature', referenceBytes);
 
       const result = {};
       for (const key of missingKeys) {
