@@ -27,6 +27,7 @@ const {
   buildIllustrationPromptContext,
   getOrCreateCharacterReference,
   getOrCreateCompanionReference,
+  parseIllustrationPeople,
   callGeminiImageWithSafeRetry,
   getIllustrationsFromRedis,
   saveIllustrationsToRedis,
@@ -91,12 +92,18 @@ module.exports = async function handler(req, res) {
       const referenceBytes = await getOrCreateCharacterReference(storyId, promptCtx.referencePrompt);
       const companionBytes = await getOrCreateCompanionReference(storyId, childData.friend);
       const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, outline[0]?.inventedCreatureCompanion, 'inventedCreature', referenceBytes);
+      const namedPeopleRefs = (await Promise.all(
+        parseIllustrationPeople(childData.customDetails).map(async (p) => ({
+          name: p.name,
+          bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+        }))
+      )).filter((p) => p.bytes);
 
       const result = {};
       for (const key of missingKeys) {
         try {
           const { scenePrompt, fallbackScenePrompt } = promptCtx.buildScene(key);
-          const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes);
+          const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
           const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, { access: 'public', contentType: 'image/png' });
           result[key] = blob.url;
           console.log(`Recovered image ${key} for ${storyId}`);

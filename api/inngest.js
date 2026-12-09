@@ -302,12 +302,18 @@ const generateStoryOrder = inngest.createFunction(
           const referenceBytes = await getOrCreateCharacterReference(storyId, promptCtx.referencePrompt, promptCtx.fallbackReferencePrompt);
           const companionBytes = await getOrCreateCompanionReference(storyId, childData.friend);
           const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, freshOutline[0]?.inventedCreatureCompanion, 'inventedCreature', referenceBytes);
+          const namedPeopleRefs = (await Promise.all(
+            parseIllustrationPeople(childData.customDetails).map(async (p) => ({
+              name: p.name,
+              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+            }))
+          )).filter((p) => p.bytes);
           let coverUrl = existingUrls['0-0'];
           if (coverUrl) {
             console.log(`Cover reused from preview: ${coverUrl.slice(0, 60)}`);
           } else {
             const { scenePrompt, fallbackScenePrompt } = promptCtx.buildScene('0-0');
-            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes);
+            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
             const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, { access: 'public', contentType: 'image/png' });
             coverUrl = blob.url;
             await saveIllustrationsToRedis(storyId, { '0-0': coverUrl });
@@ -318,6 +324,7 @@ const generateStoryOrder = inngest.createFunction(
             referenceBytesBase64: referenceBytes.toString('base64'),
             companionBytesBase64: companionBytes ? companionBytes.toString('base64') : null,
             inventedCompanionBytesBase64: inventedCompanionBytes ? inventedCompanionBytes.toString('base64') : null,
+            namedPeopleRefsBase64: namedPeopleRefs.map((p) => ({ name: p.name, bytesBase64: p.bytes.toString('base64') })),
           };
         });
         illustrations['0-0'] = coverResult.coverUrl;
@@ -347,13 +354,14 @@ const generateStoryOrder = inngest.createFunction(
             const referenceBytes = Buffer.from(coverResult.referenceBytesBase64, 'base64');
             const companionBytes = coverResult.companionBytesBase64 ? Buffer.from(coverResult.companionBytesBase64, 'base64') : undefined;
             const inventedCompanionBytes = coverResult.inventedCompanionBytesBase64 ? Buffer.from(coverResult.inventedCompanionBytesBase64, 'base64') : undefined;
+            const namedPeopleRefs = (coverResult.namedPeopleRefsBase64 || []).map((p) => ({ name: p.name, bytes: Buffer.from(p.bytesBase64, 'base64') }));
             const jobNames = [];
             for (const chunk of chunks) {
               const items = chunk.map((key) => {
                 const { scenePrompt } = promptCtx.buildScene(key);
                 return {
                   key,
-                  parts: buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes),
+                  parts: buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs),
                   imageConfig: { aspectRatio: "4:3", imageSize: "2K" },
                 };
               });
@@ -449,12 +457,13 @@ const generateStoryOrder = inngest.createFunction(
               const referenceBytes = Buffer.from(coverResult.referenceBytesBase64, 'base64');
               const companionBytes = coverResult.companionBytesBase64 ? Buffer.from(coverResult.companionBytesBase64, 'base64') : undefined;
               const inventedCompanionBytes = coverResult.inventedCompanionBytesBase64 ? Buffer.from(coverResult.inventedCompanionBytesBase64, 'base64') : undefined;
+              const namedPeopleRefs = (coverResult.namedPeopleRefsBase64 || []).map((p) => ({ name: p.name, bytes: Buffer.from(p.bytesBase64, 'base64') }));
               const result = {};
               const failures = [];
               for (const key of stillMissing) {
                 try {
                   const { scenePrompt, fallbackScenePrompt } = promptCtx.buildScene(key);
-                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes);
+                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
                   const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, { access: 'public', contentType: 'image/png' });
                   result[key] = blob.url;
                   console.log(`Image ${key} generated via real-time fallback (2K)`);
@@ -563,6 +572,14 @@ const generateStoryOrder = inngest.createFunction(
           const referenceBytes = await getOrCreateCharacterReference(storyId, referencePrompt, fallbackReferencePrompt);
           const companionBytes = await getOrCreateCompanionReference(storyId, friend);
           const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature', referenceBytes);
+          // One reference image per named secondary human (family or friend)
+          // with an explicit physical description — see parseIllustrationPeople.
+          const namedPeopleRefs = (await Promise.all(
+            parseIllustrationPeople(customDetails).map(async (p) => ({
+              name: p.name,
+              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+            }))
+          )).filter((p) => p.bytes);
 
           for (const key of keys) {
             const [ciStr, subStr] = key.split('-');
@@ -585,7 +602,7 @@ const generateStoryOrder = inngest.createFunction(
 
             try {
               const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
-              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes);
+              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
 
               const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, {
                 access: 'public',
@@ -963,8 +980,14 @@ const generatePreviewChapters = inngest.createFunction(
         const referenceBytes = await getOrCreateCharacterReference(storyId, referencePrompt, fallbackReferencePrompt);
         const companionBytes = await getOrCreateCompanionReference(storyId, friend);
         const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature', referenceBytes);
+        const namedPeopleRefs = (await Promise.all(
+          parseIllustrationPeople(customDetails).map(async (p) => ({
+            name: p.name,
+            bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+          }))
+        )).filter((p) => p.bytes);
         const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
-        const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes);
+        const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
         const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, {
           access: 'public',
           contentType: 'image/png'
@@ -1241,6 +1264,7 @@ Object.assign(handler, {
   buildIllustrationPromptContext,
   getOrCreateCharacterReference,
   getOrCreateCompanionReference,
+  parseIllustrationPeople,
   callGeminiImageWithSafeRetry,
   getIllustrationsFromRedis,
   saveIllustrationsToRedis,
@@ -1645,13 +1669,13 @@ function callGeminiImageOnce(parts, imageConfig) {
 // trip it. Without a retry, that chapter silently ships with no illustration
 // at all. Retrying once with a generic, unmistakably safe scene (same
 // character/setting, no specific action) recovers an image instead.
-async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imageConfig, companionBytes, inventedCompanionBytes) {
+async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs) {
   try {
-    return await callGeminiImage(buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes), imageConfig);
+    return await callGeminiImage(buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs), imageConfig);
   } catch (err) {
     if (!err.message.includes("PROHIBITED_CONTENT")) throw err;
     console.log(`Scene blocked by Gemini safety filter (PROHIBITED_CONTENT) — retrying with a generic fallback scene`);
-    return await callGeminiImage(buildCharacterParts(referenceBytes, fallbackScenePrompt, companionBytes, inventedCompanionBytes), imageConfig);
+    return await callGeminiImage(buildCharacterParts(referenceBytes, fallbackScenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs), imageConfig);
   }
 }
 
@@ -1671,7 +1695,7 @@ async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbac
 // out a different-looking creature in almost every scene, and again where a
 // story-invented unicorn (not the established companion, which was a cat)
 // did the same thing.
-function buildCharacterParts(referenceBytes, scene, companionBytes, inventedCompanionBytes) {
+function buildCharacterParts(referenceBytes, scene, companionBytes, inventedCompanionBytes, namedPeopleRefs) {
   const parts = [
     { inlineData: { mimeType: "image/png", data: referenceBytes.toString("base64") } },
   ];
@@ -1680,18 +1704,27 @@ function buildCharacterParts(referenceBytes, scene, companionBytes, inventedComp
   // getOrCreateCompanionReference), so the instruction for that slot has to
   // explain that incidental figure rather than let Gemini treat it as a
   // second likeness to draw from or a cue to add a second main character.
+  // namedPeopleRefs (see parseIllustrationPeople/getOrCreateCompanionReference,
+  // kind='person') adds one more reference per named secondary human (family
+  // or friend) who has an explicit physical description — same reasoning as
+  // the companion/creature references: without one, Gemini has no visual
+  // memory of that specific person across separate scene calls and drifts,
+  // even with their description repeated in text every time.
   const companions = [
     companionBytes && { bytes: companionBytes, isScaleReference: false },
     inventedCompanionBytes && { bytes: inventedCompanionBytes, isScaleReference: true },
+    ...(namedPeopleRefs || []).map((p) => ({ bytes: p.bytes, isPerson: true, name: p.name })),
   ].filter(Boolean);
   if (companions.length > 0) {
     companions.forEach((c) => {
       parts.push({ inlineData: { mimeType: "image/png", data: c.bytes.toString("base64") } });
     });
-    const ordinals = ['SECOND', 'THIRD'];
+    const ordinals = ['SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', 'EIGHTH'];
     const companionLines = companions.map((c, i) =>
       c.isScaleReference
         ? `The ${ordinals[i]} reference image shows the main character standing beside the SAME companion creature, included ONLY to establish that creature's correct size relative to the character — keep the creature's species, coloring, markings, and its scale relative to the character identical to how it appears there, never larger or smaller. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
+        : c.isPerson
+        ? `The ${ordinals[i]} reference image shows ${c.name} — whenever ${c.name} appears in the new scene, keep their hair, eyes, face, and outfit identical to this reference.`
         : `The ${ordinals[i]} reference image shows the SAME companion creature/animal — keep its species, coloring, size, and markings identical to that reference, never substituting a different kind of creature or animal.`
     ).join(' ');
     parts.push({ text: `The FIRST reference image shows the SAME main character — keep their hair, eyes, face, and outfit identical. ${companionLines} New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never any reference image itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing any of them. All reference images are for likeness guidance only and must not appear anywhere in the output image.` });
@@ -2043,12 +2076,19 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
 // restated in the prompt every single time. Not applied to the registered
 // companion, which hasn't shown this failure and doesn't usually carry an
 // unusual explicit size claim the way an invented creature's description does.
-async function getOrCreateCompanionReference(storyId, description, kind = 'companion', mainCharacterReferenceBytes) {
+async function getOrCreateCompanionReference(storyId, description, kind = 'companion', mainCharacterReferenceBytes, personName) {
   if (!description || description === 'none') return null;
   const isInvented = kind === 'inventedCreature';
-  const redisKey = isInvented ? `inventedcreatureref:${storyId}` : `companionref:${storyId}`;
-  const blobName = isInvented ? 'invented-creature-reference.png' : 'companion-reference.png';
-  const label = isInvented ? 'invented creature' : 'companion';
+  // 'person' covers any named secondary human (family or friend) with an
+  // explicit physical description from the intake's illustration-details
+  // cards (see parseIllustrationPeople) — keyed by name since a story can
+  // have several (Dad, a sibling, two friends, etc.), unlike the single
+  // shared companion/creature keys below.
+  const isPerson = kind === 'person';
+  const personSlug = isPerson ? personName.toLowerCase().replace(/[^a-z0-9]+/g, '-') : '';
+  const redisKey = isPerson ? `personref:${storyId}:${personSlug}` : isInvented ? `inventedcreatureref:${storyId}` : `companionref:${storyId}`;
+  const blobName = isPerson ? `person-reference-${personSlug}.png` : isInvented ? 'invented-creature-reference.png' : 'companion-reference.png';
+  const label = isPerson ? personName : isInvented ? 'invented creature' : 'companion';
 
   const existingUrl = await redisRequest("GET", [redisKey]);
   if (existingUrl) {
@@ -2064,6 +2104,8 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
           { inlineData: { mimeType: "image/png", data: mainCharacterReferenceBytes.toString("base64") } },
           { text: `The attached reference image shows the main character — keep their exact likeness (hair, eyes, face, outfit) identical. Draw a reference sheet showing that SAME character standing beside a NEW creature: ${description}. The creature's size must be clearly accurate relative to the character standing beside it — this image exists specifically to establish that relative scale, so do not draw the creature larger or more imposing than the description calls for just because it looks more striking. Pixar-style 3D glossy render, high production quality, warm and friendly, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body view of both, front-facing, plain neutral background, no additional scene, no action, no text or labels in the image.` },
         ]
+      : isPerson
+      ? [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. A supporting character in this story: ${description}.\n\nCharacter reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, front-facing, neutral pose, clear view of face and outfit, plain neutral background. No scene, no other characters, no text or labels in the image.` }]
       : [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. The ${isInvented ? 'creature' : 'companion'} is: ${description}.\n\n${isInvented ? 'Creature' : 'Companion'} reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, clear view, plain neutral background. No scene, no other characters, no text or labels in the image.` }];
     const gen = await callGeminiImage(parts, { aspectRatio: "3:4", imageSize: "2K" });
     const blob = await put(`illustrations/${storyId}/${blobName}`, gen.bytes, {
@@ -2113,6 +2155,34 @@ function extractIllustrationDetails(customDetails) {
     .split('\n')
     .filter(line => line.trim().startsWith('Illustration details'))
     .join('\n');
+}
+
+// Splits the "Illustration details — <section>: Name, age, gender, appearance;
+// Name2, ..." lines (built by collectIllusData in the intake form) into
+// individual {name, description} entries, one per named person who was given
+// a description. Every one of these people currently shares the SAME failure
+// mode the companion/creature had before their reference images existed —
+// nothing gives Gemini a visual memory of them between calls, so each one
+// drifts across pages even though characterPolicy's text description is
+// repeated every time (confirmed on a real order: two named friends didn't
+// reliably match their own prior appearance from page to page). This lets
+// each one get its own cached reference image below instead.
+function parseIllustrationPeople(customDetails) {
+  const detailLines = extractIllustrationDetails(customDetails).split('\n').filter(Boolean);
+  const people = [];
+  for (const line of detailLines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) continue;
+    const afterColon = line.slice(colonIdx + 1);
+    afterColon.split(';').forEach((entry) => {
+      const trimmed = entry.trim();
+      if (!trimmed) return;
+      const name = trimmed.split(',')[0].trim();
+      if (!name) return;
+      people.push({ name, description: trimmed });
+    });
+  }
+  return people;
 }
 
 // Face/pose direction for scene-generating image calls (cover, interior
