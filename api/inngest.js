@@ -106,6 +106,22 @@ function getChapterImageSetting(chap, subIndex) {
   return chap.imageSettings[subIndex] || chap.imageSettings[0] || '';
 }
 
+// Chapter-by-chapter imageSettings (above) only guarantees consistency WITHIN
+// one continuous scene — nothing pinned the book's overall season/weather
+// across the whole story, so each chapter's imageSettings was generated in
+// isolation and could drift between outdoor scenes (confirmed on a real
+// order: chapters clearly establishing cold autumn mornings and frost still
+// produced some outdoor images with lush green summer meadows and flowers).
+// outline[0].season is a one-time, book-wide season decision made at outline
+// time (see generateOutline); this appends it as a hard override so it wins
+// even when a chapter's own imageSettings phrase doesn't mention weather at
+// all. Returns '' for any outline cached before this field existed.
+function getBookSeasonLine(outline) {
+  const season = outline?.[0]?.season;
+  if (!season) return '';
+  return ` BOOK-WIDE SEASON RULE: regardless of anything else in this description, this entire book's established season is ${season} — every outdoor image (foliage, ground cover, sky, light quality, any flowers or plants) must match this exactly. Never shift to a different season's markers (no lush green summer grass, no spring blossoms, no snow) anywhere in the book unless the setting above explicitly says so.`;
+}
+
 // The intake form's raw hairLength values ("crew cut", "to the shoulders",
 // etc.) fed straight into a prompt as "to the shoulders, straight, blonde
 // hair" read awkwardly — the length modifier sits three words away from
@@ -557,7 +573,7 @@ const generateStoryOrder = inngest.createFunction(
             // Deterministic setting injection — see getChapterImageSetting's
             // comment for why this can't just rely on imagePrompts' own prose.
             const imageSetting = getChapterImageSetting(chap, sub);
-            const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
+            const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(freshOutline);
             const isCover = key === '0-0';
             const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
 
@@ -933,7 +949,7 @@ const generatePreviewChapters = inngest.createFunction(
       // Deterministic setting injection — see getChapterImageSetting's
       // comment for why this can't just rely on imagePrompts' own prose.
       const imageSetting = getChapterImageSetting(chap, 0);
-      const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
+      const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(outline);
       const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
       try {
         // Same private-reference pattern as the full order — see getOrCreateCharacterReference.
@@ -1380,6 +1396,7 @@ Return ONLY a valid JSON array of EXACTLY ${tier.chapCount} objects. Each object
 
 The Chapter 1 object only must ALSO include:
 - "bookSubtitle": a short, distinctive 2-4 word title capturing THIS story's specific invented adventure or hook (e.g. "Balloon Blaster," "The Whispering Woods," "Rocket to the Stars") — it becomes the book's title as "${name} and the [bookSubtitle]." It must be specific to what actually happens in this story, never a generic phrase like "Big Adventure" and never just a restatement of the milestone (${milestone}).
+- "season": pick exactly ONE real season for the ENTIRE book (consistent with ${city}, ${region}, and whatever time of year Chapter 1 itself establishes) and describe it in one short, concrete, factual phrase naming its visual markers — foliage/ground cover, light quality, temperature cues (e.g. "late autumn — bare to gold-leaved trees, crisp cold light, frost possible, no snow, no green summer growth or spring flowers"). This single phrase is the book's fixed season for every single illustration, interior and cover alike — the story's whole timeline must fit within this one season (weeks, at most a couple of months), never drifting into a different season as the book progresses.
 ${isCreatureDevice ? `- "inventedCreatureCompanion": a short, specific visual description of the new magical creature/animal this story's STORY DEVICE introduces — species or creature type, size relative to something concrete (e.g. "no taller than a housecat"), coloring, and any distinguishing feature. Written the same concise way a physical description is written, so an illustrator can draw it identically every time it appears in the story. This is a NEW creature invented for this story${friend && friend !== 'none' ? `, separate from the already-established companion (${friend})` : ''} — never reuse another animal or object already mentioned elsewhere in this outline.` : ''}
 
 No markdown, no explanation, just the JSON array.`;
@@ -1927,7 +1944,7 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       // that scene an identical, code-enforced anchor instead of hoping
       // two separate prose descriptions happen to agree.
       const imageSetting = getChapterImageSetting(chap, sub);
-      const settingLine = imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`;
+      const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(freshOutline);
       const isCover = key === '0-0';
       const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
       const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
