@@ -137,7 +137,11 @@ function buildHairDescriptor(hair, hairLength, hairStyle) {
 function buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye) {
   const ethnicityDesc = ethnicity ? `${ethnicity} ` : "";
   const hairDesc = buildHairDescriptor(hair, hairLength, hairStyle);
-  return `a young ${ethnicityDesc}child with ${hairDesc} hair and ${eye} eyes. Hair length must be drawn exactly as described, regardless of the character's gender.`;
+  const lengthDesc = HAIR_LENGTH_DESCRIPTORS[(hairLength || "").toLowerCase()] || hairLength;
+  const lengthRule = lengthDesc
+    ? ` CRITICAL HAIR LENGTH RULE: the hair must be ${lengthDesc} in this exact image — regardless of the character's gender, and regardless of pose. Even in a running, jumping, reaching, or other active/dynamic pose, do not shorten, simplify, or tie back the hair for the sake of the pose; keep it the same length as stated here in every single illustration.`
+    : "";
+  return `a young ${ethnicityDesc}child with ${hairDesc} hair and ${eye} eyes.${lengthRule}`;
 }
 
 // ── MAIN INNGEST FUNCTION ──
@@ -2126,7 +2130,7 @@ function getReferenceSheetStyle(age) {
 // base style rule above already asks for warmth — this override wins that
 // fight by explicitly reframing "dramatic" as "awe-inspiring," never "dangerous."
 function getCoverMoodPolicy() {
-  return `\n\nCOVER-SPECIFIC MOOD OVERRIDE: This is the book's front cover — the single image a customer sees before buying, so it must always read as inviting, exciting, and warm, never tense or threatening, regardless of how dramatic the scene description sounds (storms, spells, chases, monsters, etc). The main character's expression must be wonder, determination, or delight — bright eyes, an open/genuine smile or awe-struck expression, relaxed or excitedly-raised eyebrows — never gritted teeth, a scowl, narrowed or angry eyes, or a battle-ready snarl, even when the scene involves danger or magic gone wrong. Any other character visible on the cover must look like an excited companion sharing the adventure, not someone reacting in fear or alarm — if the scene as written implies a character is frightened, soften that into wide-eyed wonder or excitement instead. Dramatic elements (storms, glowing magic, dark skies) should read as epic, awe-inspiring atmosphere, not as something actively threatening the characters in the foreground.`;
+  return `\n\nCOVER-SPECIFIC MOOD OVERRIDE: This is the book's front cover — the single image a customer sees before buying, so it must always read as inviting, exciting, and warm, never tense or threatening, regardless of how dramatic the scene description sounds (storms, spells, chases, monsters, etc). The main character's expression must be wonder, determination, or delight — bright eyes, an open/genuine smile or awe-struck expression, relaxed or excitedly-raised eyebrows — never gritted teeth, a scowl, narrowed or angry eyes, or a battle-ready snarl, even when the scene involves danger or magic gone wrong. Any other character visible on the cover must look like an excited companion sharing the adventure, not someone reacting in fear or alarm — if the scene as written implies a character is frightened, soften that into wide-eyed wonder or excitement instead. Dramatic elements (storms, glowing magic, dark skies) should read as epic, awe-inspiring atmosphere, not as something actively threatening the characters in the foreground. CRITICAL NO-TYPOGRAPHY RULE: the book's actual title is composited on afterward as real, separate text — this illustration itself must be pure artwork with absolutely zero text of any kind. Do not invent a title, banner, sign, label, or any shape that reads as letters or words anywhere in the frame — not on clothing, not in the sky, not in clouds, glowing magic, light trails, or any background object. If the scene suggests lettering (a sign, a book, a glowing word), render it as plain, blank, or abstract shape instead.`;
 }
 
 function getMilestoneTitle(milestone) {
