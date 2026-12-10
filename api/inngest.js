@@ -122,6 +122,24 @@ function getBookSeasonLine(outline) {
   return ` BOOK-WIDE SEASON RULE: regardless of anything else in this description, this entire book's established season is ${season} — every outdoor image (foliage, ground cover, sky, light quality, any flowers or plants) must match this exactly. Never shift to a different season's markers (no lush green summer grass, no spring blossoms, no snow) anywhere in the book unless the setting above explicitly says so.`;
 }
 
+// Every scene prompt tells Gemini to "keep hair, eyes, face, and outfit
+// identical" to the main character's one reference image — necessary so the
+// character's look doesn't drift across 60+ separate calls (same reasoning
+// as the season/hair-length fixes above), but it's a blanket rule with no
+// exception, so it also forces the reference sheet's default daytime outfit
+// into bed/sleep scenes where the text calls for pajamas instead (confirmed:
+// bedroom/waking-up scenes rendered in the same daytime outfit as every
+// other scene). Detects a bed/sleep moment from its own imagePrompt/
+// imageSetting text and overrides the "keep outfit identical" instruction
+// for that one image only — everything else (hair, eyes, face) still must
+// match the reference.
+const BED_SCENE_RE = /\bbed(room)?\b|\bpajamas?\b|\bpyjamas?\b|\btucked in\b|\bwaking up\b|\bwakes up\b|\basleep\b|\bbedtime\b|\bnightgown\b|\bunder the covers\b|\bnightlight\b/i;
+function getBedSceneClothingOverride(promptText, imageSetting) {
+  const text = `${promptText || ''} ${imageSetting || ''}`;
+  if (!BED_SCENE_RE.test(text)) return '';
+  return ` CLOTHING OVERRIDE: this is a bed/sleep moment — draw the main character in pajamas or simple sleepwear instead of the outfit shown in the reference image. Keep their hair, eyes, and face identical to the reference; only the clothing changes for this one scene.`;
+}
+
 // The intake form's raw hairLength values ("crew cut", "to the shoulders",
 // etc.) fed straight into a prompt as "to the shoulders, straight, blonde
 // hair" read awkwardly — the length modifier sits three words away from
@@ -591,8 +609,9 @@ const generateStoryOrder = inngest.createFunction(
             // comment for why this can't just rely on imagePrompts' own prose.
             const imageSetting = getChapterImageSetting(chap, sub);
             const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(freshOutline);
+            const clothingOverride = getBedSceneClothingOverride(promptText, imageSetting);
             const isCover = key === '0-0';
-            const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+            const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
 
             if (isCover && existingUrls['0-0']) {
               result['0-0'] = existingUrls['0-0'];
@@ -601,7 +620,7 @@ const generateStoryOrder = inngest.createFunction(
             }
 
             try {
-              const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+              const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
               const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
 
               const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, {
@@ -967,7 +986,8 @@ const generatePreviewChapters = inngest.createFunction(
       // comment for why this can't just rely on imagePrompts' own prose.
       const imageSetting = getChapterImageSetting(chap, 0);
       const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(outline);
-      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
+      const clothingOverride = getBedSceneClothingOverride(promptText, imageSetting);
+      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}${clothingOverride}`;
       try {
         // Same private-reference pattern as the full order — see getOrCreateCharacterReference.
         // This reference (and, once generated, the cover itself) both survive on their own
@@ -986,7 +1006,7 @@ const generatePreviewChapters = inngest.createFunction(
             bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
           }))
         )).filter((p) => p.bytes);
-        const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}`;
+        const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}${clothingOverride}`;
         const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
         const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, {
           access: 'public',
@@ -1979,9 +1999,10 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       // two separate prose descriptions happen to agree.
       const imageSetting = getChapterImageSetting(chap, sub);
       const settingLine = (imageSetting ? `Setting: ${city}, ${region} — specifically: ${imageSetting}.` : `Setting: ${city}, ${region}.`) + getBookSeasonLine(freshOutline);
+      const clothingOverride = getBedSceneClothingOverride(promptText, imageSetting);
       const isCover = key === '0-0';
-      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
-      const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}`;
+      const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
+      const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
       return { scenePrompt, fallbackScenePrompt, isCover };
     },
   };
