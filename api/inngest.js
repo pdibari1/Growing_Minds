@@ -337,13 +337,12 @@ const generateStoryOrder = inngest.createFunction(
             await saveIllustrationsToRedis(storyId, { '0-0': coverUrl });
             console.log(`Cover generated (4K, real-time)`);
           }
-          return {
-            coverUrl,
-            referenceBytesBase64: referenceBytes.toString('base64'),
-            companionBytesBase64: companionBytes ? companionBytes.toString('base64') : null,
-            inventedCompanionBytesBase64: inventedCompanionBytes ? inventedCompanionBytes.toString('base64') : null,
-            namedPeopleRefsBase64: namedPeopleRefs.map((p) => ({ name: p.name, bytesBase64: p.bytes.toString('base64') })),
-          };
+          // Every reference used above is already persisted to Blob with its
+          // URL cached in Redis (see loadAllReferenceBytes) — returning only
+          // the cover URL keeps this step's output small. Downstream steps
+          // that need the actual reference bytes re-fetch them from that
+          // cache instead of threading base64 through step state.
+          return { coverUrl };
         });
         illustrations['0-0'] = coverResult.coverUrl;
 
@@ -369,10 +368,7 @@ const generateStoryOrder = inngest.createFunction(
 
           const batchJobNames = await step.run("submit-illustration-batch", async () => {
             const promptCtx = buildIllustrationPromptContext(childData, freshOutline, tier);
-            const referenceBytes = Buffer.from(coverResult.referenceBytesBase64, 'base64');
-            const companionBytes = coverResult.companionBytesBase64 ? Buffer.from(coverResult.companionBytesBase64, 'base64') : undefined;
-            const inventedCompanionBytes = coverResult.inventedCompanionBytesBase64 ? Buffer.from(coverResult.inventedCompanionBytesBase64, 'base64') : undefined;
-            const namedPeopleRefs = (coverResult.namedPeopleRefsBase64 || []).map((p) => ({ name: p.name, bytes: Buffer.from(p.bytesBase64, 'base64') }));
+            const { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs } = await loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx);
             const jobNames = [];
             for (const chunk of chunks) {
               const items = chunk.map((key) => {
@@ -472,10 +468,7 @@ const generateStoryOrder = inngest.createFunction(
           if (stillMissing.length > 0) {
             const fallback = await step.run("generate-illustrations-fallback", async () => {
               const promptCtx = buildIllustrationPromptContext(childData, freshOutline, tier);
-              const referenceBytes = Buffer.from(coverResult.referenceBytesBase64, 'base64');
-              const companionBytes = coverResult.companionBytesBase64 ? Buffer.from(coverResult.companionBytesBase64, 'base64') : undefined;
-              const inventedCompanionBytes = coverResult.inventedCompanionBytesBase64 ? Buffer.from(coverResult.inventedCompanionBytesBase64, 'base64') : undefined;
-              const namedPeopleRefs = (coverResult.namedPeopleRefsBase64 || []).map((p) => ({ name: p.name, bytes: Buffer.from(p.bytesBase64, 'base64') }));
+              const { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs } = await loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx);
               const result = {};
               const failures = [];
               for (const key of stillMissing) {
@@ -2170,6 +2163,32 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
     console.error(`${label} reference generation failed for ${storyId}, falling back to text-only ${label} policy: ${e.message}`);
     return null;
   }
+}
+
+// Re-derives the full set of reference-image bytes (main character, companion,
+// invented creature, named people) for a story. Every one of these is already
+// persisted to Blob storage with its URL cached in Redis by the time this is
+// called from anywhere other than the very first "generate-cover" step, so
+// each getOrCreate* call below just hits its cache fast-path (one cheap blob
+// fetch) rather than regenerating anything. Exists so step.run closures that
+// need these bytes can fetch them fresh instead of threading them through a
+// prior step's return value — a step's return value is memoized into
+// Inngest's function-run state and resent as part of the HTTP response on
+// every subsequent step, and base64 for a cover's-worth of reference images
+// (main character + companion + invented companion + up to several named
+// people) is large enough on its own to blow past Vercel's response-body
+// size limit. Confirmed on a real order once named-people references shipped.
+async function loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx) {
+  const referenceBytes = await getOrCreateCharacterReference(storyId, promptCtx.referencePrompt, promptCtx.fallbackReferencePrompt);
+  const companionBytes = await getOrCreateCompanionReference(storyId, childData.friend);
+  const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, freshOutline[0]?.inventedCreatureCompanion, 'inventedCreature', referenceBytes);
+  const namedPeopleRefs = (await Promise.all(
+    parseIllustrationPeople(childData.customDetails).map(async (p) => ({
+      name: p.name,
+      bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+    }))
+  )).filter((p) => p.bytes);
+  return { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs };
 }
 
 function fetchImageBytes(url) {
