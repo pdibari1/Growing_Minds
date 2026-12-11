@@ -2518,15 +2518,18 @@ async function generatePDF(childName, chapters, child, tier, illustrations = {},
     color: #1a1a2e;
     margin-bottom: 28px;
     line-height: 1.2;
+    break-after: avoid; page-break-after: avoid;
   }
   .chapter-divider {
     width: 40px; height: 3px;
     background: #2d6a4f;
     margin-bottom: 28px;
     border-radius: 2px;
+    break-after: avoid; page-break-after: avoid;
   }
 
-  /* Body text */
+  /* Body text — orphans/widows stop a single stray line of a paragraph
+     being stranded alone at the top or bottom of a page break. */
   .chapter-body p {
     font-family: Arial, sans-serif;
     font-size: ${parseInt(age) <= 5 ? '14pt' : parseInt(age) <= 9 ? '13pt' : '12pt'};
@@ -2535,6 +2538,7 @@ async function generatePDF(childName, chapters, child, tier, illustrations = {},
     color: #1a1a2e;
     margin-bottom: ${parseInt(age) <= 5 ? '1.4em' : '1.2em'};
     text-align: left;
+    orphans: 3; widows: 3;
   }
 
   /* Drop cap on first paragraph of each chapter */
@@ -2549,7 +2553,8 @@ async function generatePDF(childName, chapters, child, tier, illustrations = {},
     margin-top: 8px;
   }
 
-  /* Illustrations */
+  /* Illustrations — break-inside: avoid stops an image splitting across a
+     page boundary (the image itself, not just its surrounding text). */
   .chapter-body img {
     width: 100%;
     max-width: 420px;
@@ -2557,15 +2562,19 @@ async function generatePDF(childName, chapters, child, tier, illustrations = {},
     margin: 2rem auto;
     border-radius: 8px;
     box-shadow: 0 3px 16px rgba(0,0,0,0.13);
+    break-inside: avoid; page-break-inside: avoid;
   }
 
-  /* Chapter end ornament */
+  /* Chapter end ornament — break-before: avoid keeps it with the last line
+     of body text it closes, instead of risking landing alone at the top of
+     a new page if the chapter text barely overflows. */
   .chapter-end {
     text-align: center;
     color: #2d6a4f;
     font-size: 16pt;
     margin-top: 2rem;
     opacity: 0.4;
+    break-before: avoid; page-break-before: avoid;
   }
 
   /* Page footer - removed, causes overlap with PDFShift */
