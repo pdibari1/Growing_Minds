@@ -592,8 +592,10 @@ const generateStoryOrder = inngest.createFunction(
           const inventedCompanionBytes = await getOrCreateCompanionReference(storyId, inventedCreatureDesc, 'inventedCreature', referenceBytes);
           // One reference image per named secondary human (family or friend)
           // with an explicit physical description — see parseIllustrationPeople.
+          const illustrationPeople = parseIllustrationPeople(customDetails);
+          const describedNames = illustrationPeople.map((p) => p.name);
           const namedPeopleRefs = (await Promise.all(
-            parseIllustrationPeople(customDetails).map(async (p) => ({
+            illustrationPeople.map(async (p) => ({
               name: p.name,
               bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
             }))
@@ -604,7 +606,11 @@ const generateStoryOrder = inngest.createFunction(
             const ci = Number(ciStr);
             const sub = Number(subStr);
             const chap = freshOutline[ci];
-            const promptText = getChapterImagePrompt(chap, sub, `${name} on an adventure in ${city}`);
+            const rawPromptText = getChapterImagePrompt(chap, sub, `${name} on an adventure in ${city}`);
+            // If the imagePrompts rule slipped and this moment implies a
+            // second, UNDESCRIBED body in frame, swap in a safe solo
+            // description instead (see getSafeScenePromptText).
+            const promptText = getSafeScenePromptText(rawPromptText, name, describedNames);
             // Deterministic setting injection — see getChapterImageSetting's
             // comment for why this can't just rely on imagePrompts' own prose.
             const imageSetting = getChapterImageSetting(chap, sub);
@@ -981,7 +987,11 @@ const generatePreviewChapters = inngest.createFunction(
         ? `${baseStyle} Bright, dynamic, colorful energy. ${genreVisual}`
         : `${baseStyle} Detailed, dramatic, cinematic energy. ${genreVisual}`;
       const chap = outline[0];
-      const promptText = getChapterImagePrompt(chap, 0, `${name} leaning forward mid-step, caught in a moment of discovery in ${city}`);
+      const rawPromptText = getChapterImagePrompt(chap, 0, `${name} leaning forward mid-step, caught in a moment of discovery in ${city}`);
+      // If the imagePrompts rule slipped and this moment implies a second,
+      // UNDESCRIBED body in frame, swap in a safe solo description instead
+      // (see getSafeScenePromptText).
+      const promptText = getSafeScenePromptText(rawPromptText, name, parseIllustrationPeople(customDetails).map((p) => p.name));
       // Deterministic setting injection — see getChapterImageSetting's
       // comment for why this can't just rely on imagePrompts' own prose.
       const imageSetting = getChapterImageSetting(chap, 0);
@@ -1426,6 +1436,7 @@ BASELINE RULE: Before the ${genre || 'fantasy'} hook ignites in Chapters 1–2, 
 SCENE CONTINUITY RULE: Never open a chapter with a hard reset to a new setting just because time has passed (e.g. "the next day at school," "that weekend at camp") with nothing connecting it to what just happened. Every chapter must carry forward something concrete from the chapter before it — an unresolved problem, a goal ${name} is now pursuing, a question they need answered, or an emotion they're still working through — and that carried-forward thing is what puts ${name} in this chapter's setting, not mere timekeeping. If the location changes, the summary must make clear it changes because of what just happened, not simply because a new day or activity started.
 
 ADVENTURE INTEGRATION RULE: The ${genre || 'fantasy'} adventure must not stay confined to a separate "adventure world" that ${name} visits and then cleanly leaves behind, resetting ordinary life back to mundane in between. Once ignited in Chapters 1–2, it follows ${name} home and stays active in their everyday settings (home, school, family, friends) for the rest of the book — a magic object lives in ${name}'s room, a power shows up at the dinner table, a consequence follows ${name} to school the next day, and so on, whatever fits this story. Ordinary life and the adventure should read as one continuous, escalating thing happening to ${name}, never as two separate categories of scene that alternate. By Chapters 25–30, the adventure's effects should be fully present in ${name}'s ordinary life rather than something wrapped up and left behind in a special separate place.
+IMAGE COMPOSITION VARIETY RULE: Across the book's imagePrompts as a whole, don't let every single one default to the same close, static shot of ${name} performing a small gesture (sitting at a table, looking down at something, holding an object). Vary the shot type — include some wider, more environmental shots too: a fuller view of the setting itself, ${name} shown full-body in a bigger space, or a wide establishing view of the surrounding landscape (mountains, foothills, the town, a yard, a park) rather than only close-in framing. Favor open or public settings (outdoors, a yard, a park, a landscape view) for these wider shots over a specific private interior (the inside of their actual house or classroom), since a specific private space is always an illustrator's invention and a wide shot of one risks looking more wrong than a close, atmospheric one. A genuinely climactic, high-stakes, or emotionally pivotal chapter is a good candidate for one of these wider or more dramatic compositions rather than the same close framing used elsewhere.
 ${emotionFramingLine}${coRegulationLine}
 ${storyVarietyLines}
 
@@ -1435,7 +1446,7 @@ Return ONLY a valid JSON array of EXACTLY ${tier.chapCount} objects. Each object
 - "title": chapter title WITHOUT chapter number (4-6 words, evocative e.g. "The Day Everything Changed")
 - "carriesForward": one sentence naming the specific problem, goal, question, or emotion carried over from the previous chapter that drives this chapter's events (for Chapter 1, describe the everyday-world hook that pulls the reader in instead)
 - "summary": 2-3 sentence summary of what happens, written so it clearly follows from "carriesForward" rather than starting a fresh, disconnected scene
-- "imagePrompts": an array of EXACTLY ${tier.imagesPerChap} one-sentence description(s) of key visual moments in this chapter${tier.imagesPerChap > 1 ? ` — prefer genuinely DIFFERENT beats from this chapter's events (e.g. an early moment, a middle moment, a later moment) over minor variations of one pose` : ''}. Every single one must describe something that actually happens in THIS chapter's own events, grounded in its summary above — never a scene from a later chapter, a preview of an adventure still to come, or generic adventure/magical imagery invented just to fill a slot. If this chapter's real events don't contain ${tier.imagesPerChap} genuinely distinct visual beats (a short, quiet chapter early in the book, say, before the adventure has ignited), it's better to show two different moments or angles of the SAME real event than to invent something that isn't actually in the chapter. Each one written as ${name} actively mid-action or mid-discovery (leaning forward, reaching, running, pointing, reacting) with a clear direction of gaze — never ${name} simply standing, posing, or smiling at the viewer. Describe ONLY ${name} and the setting/action — never write any other person (friends, siblings, classmates, a teacher, etc.) into this visual description, even if they're part of this chapter's events. If a moment involves someone else, frame it as ${name}'s own reaction or action in response to them (what ${name} is doing, reaching for, looking at) rather than describing that other person's presence, face, or appearance — an illustrator cannot draw a real person's likeness from a chapter summary alone. This also means avoiding any action that requires a second body in frame even without naming or describing one — a high five, a hug, holding hands, walking arm in arm, sitting shoulder to shoulder, and similar two-person contact all imply someone else is physically there to be drawn. Describe ${name}'s own gesture or expression alone instead (reaching a hand out, a wide smile, a relieved exhale) — if the moment truly only makes sense with two people pictured together, pick a different beat from the chapter instead.
+- "imagePrompts": an array of EXACTLY ${tier.imagesPerChap} one-sentence description(s) of key visual moments in this chapter${tier.imagesPerChap > 1 ? ` — prefer genuinely DIFFERENT beats from this chapter's events (e.g. an early moment, a middle moment, a later moment) over minor variations of one pose` : ''}. Every single one must describe something that actually happens in THIS chapter's own events, grounded in its summary above — never a scene from a later chapter, a preview of an adventure still to come, or generic adventure/magical imagery invented just to fill a slot. If this chapter's real events don't contain ${tier.imagesPerChap} genuinely distinct visual beats (a short, quiet chapter early in the book, say, before the adventure has ignited), it's better to show two different moments or angles of the SAME real event than to invent something that isn't actually in the chapter. Each one written as ${name} actively mid-action or mid-discovery (leaning forward, reaching, running, pointing, reacting) with a clear direction of gaze — never ${name} simply standing, posing, or smiling at the viewer. PEOPLE IN FRAME: a named person who has an explicit physical description in the "Illustration details" lines within the custom details below (an illustrator can draw them reliably from that) may appear directly in this visual description, including interacting with ${name} — write what they're doing together naturally, by name. Anyone else — anyone without a physical description given there, including unnamed classmates, teachers, or background figures — must still be left out of this visual description entirely: describe ONLY ${name} and the setting/action. If a moment involves one of these undescribed people, frame it as ${name}'s own reaction or action in response to them (what ${name} is doing, reaching for, looking at) rather than describing that person's presence, face, or appearance — an illustrator cannot draw a real, undescribed person's likeness from a chapter summary alone. This also means avoiding any action that implies a second UNDESCRIBED body in frame even without naming one — a high five, a hug, holding hands, and similar two-person contact with someone who has no description. Describe ${name}'s own gesture or expression alone instead (reaching a hand out, a wide smile, a relieved exhale) — if the moment truly only makes sense with two people pictured together and neither has a description, pick a different beat from the chapter instead.
 - "imageSettings": an array of EXACTLY ${tier.imagesPerChap} short phrases, one per imagePrompt in the same order — each naming that image's specific physical location, time of day, and weather/season (e.g. "the snowy field behind school, late winter afternoon, overcast" or "Julianna's kitchen, morning, warm indoor light"). CRITICAL: when two or more of this chapter's images depict beats of what is really one continuous scene (the same characters, the same conversation or magical event, only seconds or minutes apart), their imageSettings entries must be the EXACT SAME STRING, copied verbatim — not just similar wording. Only use a different imageSettings string when the story has genuinely moved to a different place or time (a real scene change, a time skip). This is a separate, short, factual phrase — not a restatement of the action in imagePrompts.
 
 The Chapter 1 object only must ALSO include:
@@ -1921,9 +1932,27 @@ function extractBatchResults(jobResponse) {
 // deterministic net under the two instruction-based safeguards.
 const TWO_PERSON_CONTACT_RE = /high[\s-]?fiv|\bhug(?:s|ged|ging)?\b|\bembrac|holding hands|\barm[\s-]in[\s-]arm\b|\bhandshake\b|shook hands|shoulder to shoulder|piggyback/i;
 
+// Named people with a physical description (see parseIllustrationPeople) now
+// get their own cached reference image, so a two-person-contact moment that
+// names one of them is actually safe to send to Gemini as-is — the ORIGINAL
+// bug TWO_PERSON_CONTACT_RE exists to catch was an UNDESCRIBED implied
+// second person defaulting to a duplicate of the main character, which can't
+// happen for someone who has their own reference image. Only swap to the
+// safe solo fallback when the flagged phrasing doesn't also name one of the
+// story's described people.
+function getSafeScenePromptText(rawPromptText, name, describedNames) {
+  if (!TWO_PERSON_CONTACT_RE.test(rawPromptText)) return rawPromptText;
+  const mentionsDescribedPerson = (describedNames || []).some((n) => rawPromptText.toLowerCase().includes(n.toLowerCase()));
+  if (mentionsDescribedPerson) return rawPromptText;
+  return `${name} smiling warmly, caught in a quiet, happy moment alone`;
+}
+
 function buildIllustrationPromptContext(childData, freshOutline, tier) {
   const { name, age, ethnicity, hair, hairLength, hairStyle, eye, city, region, genre, genreStyle, friend, customDetails } = childData;
   const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye);
+  // See getSafeScenePromptText — a two-person-contact moment naming one of
+  // these is safe to keep as-is, since each has their own reference image.
+  const describedNames = parseIllustrationPeople(customDetails).map((p) => p.name);
 
   const illustrationDetails = extractIllustrationDetails(customDetails);
   const characterPolicy = `\n\nIMPORTANT — depicting people: Only ${name} should be drawn as a specific, identifiable individual with a consistent face and appearance. Any other named real person — parents, siblings, friends, classmates, a teacher, etc. — must be left OUT of the illustration entirely unless a physical description for them is explicitly given below. This overrides the scene description above: if that scene mentions, implies, or is about another person (friends celebrating with ${name}, a teacher listening to ${name}, classmates nearby, a group, etc.) and no physical description for them is given below, do NOT draw that person at all — not as a named figure, not as a generic faceless or turned-away figure, not as a blurred or out-of-focus shape in the background. Re-frame the shot to show only ${name} — their own action, reaction, or expression — and the setting, as if everyone else had been cropped out of frame, since any invented depiction risks looking nothing like the real person.${illustrationDetails ? `\n\nPhysical descriptions to match exactly for these people if they appear in the scene:\n${illustrationDetails}` : ''}`;
@@ -1983,12 +2012,10 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       const sub = Number(subStr);
       const chap = freshOutline[ci];
       const rawPromptText = getChapterImagePrompt(chap, sub, `${name} on an adventure in ${city}`);
-      // If the imagePrompts rule slipped and this moment implies a second
-      // body in frame, don't send that text to Gemini at all — swap in a
-      // safe solo description instead (see TWO_PERSON_CONTACT_RE above).
-      const promptText = TWO_PERSON_CONTACT_RE.test(rawPromptText)
-        ? `${name} smiling warmly, caught in a quiet, happy moment alone`
-        : rawPromptText;
+      // If the imagePrompts rule slipped and this moment implies a second,
+      // UNDESCRIBED body in frame, don't send that text to Gemini at all —
+      // swap in a safe solo description instead (see getSafeScenePromptText).
+      const promptText = getSafeScenePromptText(rawPromptText, name, describedNames);
       // Deterministic setting injection — don't rely on imagePrompts' own
       // prose to stay consistent across images of one continuous scene
       // (confirmed unreliable on a real order: free text alone kept
