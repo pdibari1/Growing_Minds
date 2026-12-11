@@ -2066,6 +2066,14 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
   // minor's description regardless of the surrounding negation — the same
   // false-positive pattern as the earlier weapon/attack-language incident.
   const referenceSuffix = `\n\nCharacter reference sheet, rendered as a stylized cartoon illustration in the exact art style described above — not a photograph or realistic render. Full body, front-facing, neutral pose, clear view of face and outfit, plain neutral background. No scene, no other characters, no text or labels in the image.`;
+  // "1K" here, not "2K" — this image is never shown to the customer, only
+  // fed back into Gemini as a likeness guide, and it gets re-embedded as
+  // base64 in every later scene/batch call for this story. At "2K" that
+  // duplication (especially once several named-person references are added
+  // on top — see getOrCreateCompanionReference) built a request large enough
+  // to crash the function outright on a real order. "1K" is plenty of detail
+  // for likeness guidance and cuts that duplicated payload substantially.
+  const REFERENCE_IMAGE_CONFIG = { aspectRatio: "3:4", imageSize: "1K" };
   let gen;
   try {
     gen = await callGeminiImage(
@@ -2078,7 +2086,7 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
       // the style requirement right next to "reference sheet," and explicitly
       // ruling out photorealism, is the fix.
       [{ text: `${prompt}${referenceSuffix}` }],
-      { aspectRatio: "3:4", imageSize: "2K" }
+      REFERENCE_IMAGE_CONFIG
     );
   } catch (err) {
     // Every OTHER image call site in this file (cover, interior, batch) already
@@ -2093,7 +2101,7 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
     console.log(`Character reference blocked by Gemini safety filter (PROHIBITED_CONTENT) for ${storyId} — retrying with a simplified fallback description`);
     gen = await callGeminiImage(
       [{ text: `${fallbackPrompt}${referenceSuffix}` }],
-      { aspectRatio: "3:4", imageSize: "2K" }
+      REFERENCE_IMAGE_CONFIG
     );
   }
   const blob = await put(`illustrations/${storyId}/reference.png`, gen.bytes, {
@@ -2165,7 +2173,11 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
       : isPerson
       ? [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. A supporting character in this story: ${description}.\n\nCharacter reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, front-facing, neutral pose, clear view of face and outfit, plain neutral background. No scene, no other characters, no text or labels in the image.` }]
       : [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. The ${isInvented ? 'creature' : 'companion'} is: ${description}.\n\n${isInvented ? 'Creature' : 'Companion'} reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, clear view, plain neutral background. No scene, no other characters, no text or labels in the image.` }];
-    const gen = await callGeminiImage(parts, { aspectRatio: "3:4", imageSize: "2K" });
+    // "1K", not "2K" — same reasoning as REFERENCE_IMAGE_CONFIG above: this
+    // is a likeness guide duplicated into every later call, never the
+    // customer-facing output, and named-person references stacked onto this
+    // at "2K" built a request large enough to crash the function outright.
+    const gen = await callGeminiImage(parts, { aspectRatio: "3:4", imageSize: "1K" });
     const blob = await put(`illustrations/${storyId}/${blobName}`, gen.bytes, {
       access: 'public',
       contentType: 'image/png'
