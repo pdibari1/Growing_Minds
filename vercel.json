@@ -49,6 +49,9 @@
     "api/recover-dropped-order.js": {
       "maxDuration": 15
     },
+    "api/clear-story-references.js": {
+      "maxDuration": 15
+    },
     "api/recover-missing-illustrations.js": {
       "maxDuration": 800
     },
