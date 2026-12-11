@@ -347,20 +347,34 @@ const generateStoryOrder = inngest.createFunction(
         illustrations['0-0'] = coverResult.coverUrl;
 
         if (interiorKeys.length > 0) {
-          // Cap each batch job's image count so a single terminal response can
-          // never get big enough to OOM the function. Confirmed on a real
-          // order: one ~58-image job's terminal response (every image's
-          // base64 data, duplicated across two JSON paths per
-          // extractBatchResults' comment) crashed Vercel's Hobby plan's fixed
-          // 1024MB limit outright ("instance was killed because it ran out
-          // of available memory") — and Hobby has no higher tier to move to.
-          // A 2-image test job has always worked fine; this chunk size is a
-          // conservative middle ground between those two known data points,
-          // not a guess at the response's internal size. All chunks are
-          // submitted up front and polled together below so total wait time
-          // is bounded by the slowest single chunk, not the sum of all of
-          // them.
-          const MAX_IMAGES_PER_BATCH_JOB = 20;
+          // Cap each batch job's image count so a single outbound submission
+          // can never get big enough to OOM the function or stall long enough
+          // to be killed by a proxy. Confirmed on a real order: one ~58-image
+          // job's terminal response (every image's base64 data, duplicated
+          // across two JSON paths per extractBatchResults' comment) crashed
+          // Vercel's Hobby plan's fixed 1024MB limit outright ("instance was
+          // killed because it ran out of available memory") — and Hobby has
+          // no higher tier to move to. A 2-image test job has always worked
+          // fine with 3 reference images (main character + companion +
+          // invented companion) embedded per item, so 3 refs × 20 images ≈ 60
+          // duplicated reference blobs per request is the proven-safe budget.
+          // Named-person references (parseIllustrationPeople) can add several
+          // more reference images per item on top of that — confirmed on a
+          // real order: a story with 5 named people (8 reference images per
+          // item) crashed submit-illustration-batch outright with an
+          // unhandled 500 before any step output, since the same fixed chunk
+          // size of 20 now embedded ~160 duplicated reference blobs in one
+          // request. Scale the chunk size down to hold that same ~60-blob
+          // budget regardless of how many named people a story has, so a
+          // bigger cast means smaller (not fewer) batch jobs rather than a
+          // bigger request. All chunks are submitted up front and polled
+          // together below so total wait time is bounded by the slowest
+          // single chunk, not the sum of all of them.
+          const referenceImageCount = 1 // main character — always present
+            + (childData.friend && childData.friend !== 'none' ? 1 : 0)
+            + (freshOutline[0]?.inventedCreatureCompanion ? 1 : 0)
+            + parseIllustrationPeople(childData.customDetails).length;
+          const MAX_IMAGES_PER_BATCH_JOB = Math.max(1, Math.floor(60 / referenceImageCount));
           const chunks = [];
           for (let i = 0; i < interiorKeys.length; i += MAX_IMAGES_PER_BATCH_JOB) {
             chunks.push(interiorKeys.slice(i, i + MAX_IMAGES_PER_BATCH_JOB));
