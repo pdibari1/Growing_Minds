@@ -168,14 +168,22 @@ function buildHairDescriptor(hair, hairLength, hairStyle) {
 // where an LLM writing prose has no equivalent gender-bias-in-hair-length
 // failure mode). The explicit anti-bias sentence is the other half of the
 // hair-length fix above.
-function buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye) {
+function buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye, age) {
   const ethnicityDesc = ethnicity ? `${ethnicity} ` : "";
   const hairDesc = buildHairDescriptor(hair, hairLength, hairStyle);
   const lengthDesc = HAIR_LENGTH_DESCRIPTORS[(hairLength || "").toLowerCase()] || hairLength;
   const lengthRule = lengthDesc
     ? ` CRITICAL HAIR LENGTH RULE: the hair must be ${lengthDesc} in this exact image — regardless of the character's gender, and regardless of pose. Even in a running, jumping, reaching, or other active/dynamic pose, do not shorten, simplify, or tie back the hair for the sake of the pose; keep it the same length as stated here in every single illustration.`
     : "";
-  return `a young ${ethnicityDesc}child with ${hairDesc} hair and ${eye} eyes.${lengthRule}`;
+  // Stating the real age here (not just "a young child") gives every scene
+  // prompt a concrete, repeated anchor for how old/small the character
+  // should look — confirmed necessary on a real order: with only "a young
+  // child" to go on, the main character's own body proportions drifted
+  // noticeably older specifically in busier, multi-reference-image scenes
+  // (several other people in frame at once), even though her own reference
+  // image alone kept her looking right in quieter solo shots.
+  const ageDesc = age ? `${age}-year-old ` : "young ";
+  return `a ${ageDesc}${ethnicityDesc}child with ${hairDesc} hair and ${eye} eyes.${lengthRule}`;
 }
 
 // ── MAIN INNGEST FUNCTION ──
@@ -323,7 +331,7 @@ const generateStoryOrder = inngest.createFunction(
           const namedPeopleRefs = (await Promise.all(
             parseIllustrationPeople(childData.customDetails).map(async (p) => ({
               name: p.name,
-              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', referenceBytes, p.name),
             }))
           )).filter((p) => p.bytes);
           let coverUrl = existingUrls['0-0'];
@@ -523,7 +531,7 @@ const generateStoryOrder = inngest.createFunction(
           console.log(`Generating illustration batch ${b + 1}/${imgBatches}: ${keys.length} images`);
 
           const { name, age, ethnicity, hair, hairLength, hairStyle, eye, city, region, genre, genreStyle, friend, customDetails } = childData;
-          const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye);
+          const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye, age);
 
           // Only the primary character (and any secondary character with an explicit
           // physical description) gets drawn as a specific, identifiable individual —
@@ -604,7 +612,7 @@ const generateStoryOrder = inngest.createFunction(
           const namedPeopleRefs = (await Promise.all(
             illustrationPeople.map(async (p) => ({
               name: p.name,
-              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+              bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', referenceBytes, p.name),
             }))
           )).filter((p) => p.bytes);
 
@@ -949,7 +957,7 @@ const generatePreviewChapters = inngest.createFunction(
     // Generate cover illustration
     await step.run("generate-preview-cover", async () => {
       const { name, age, ethnicity, hair, hairLength, hairStyle, eye, city, region, genre, genreStyle, friend, customDetails } = childData;
-      const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye);
+      const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye, age);
       // Only the primary character (and any secondary character with an explicit
       // physical description) gets drawn as a specific, identifiable individual —
       // see the same policy in the full-order illustration step for why.
@@ -1020,7 +1028,7 @@ const generatePreviewChapters = inngest.createFunction(
         const namedPeopleRefs = (await Promise.all(
           parseIllustrationPeople(customDetails).map(async (p) => ({
             name: p.name,
-            bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+            bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', referenceBytes, p.name),
           }))
         )).filter((p) => p.bytes);
         const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}${clothingOverride}`;
@@ -1765,12 +1773,17 @@ function buildCharacterParts(referenceBytes, scene, companionBytes, inventedComp
       c.isScaleReference
         ? `The ${ordinals[i]} reference image shows the main character standing beside the SAME companion creature, included ONLY to establish that creature's correct size relative to the character — keep the creature's species, coloring, markings, and its scale relative to the character identical to how it appears there, never larger or smaller. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
         : c.isPerson
-        ? `The ${ordinals[i]} reference image shows ${c.name} — whenever ${c.name} appears in the new scene, keep their hair, eyes, face, and outfit identical to this reference.`
+        ? `The ${ordinals[i]} reference image shows ${c.name} standing beside the main character, included so ${c.name}'s correct age/size relative to the main character is clear — whenever ${c.name} appears in the new scene, keep their hair, eyes, face, outfit, and their apparent age/body proportions (including their size relative to the main character) identical to how ${c.name} (not the main character) appears there. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
         : `The ${ordinals[i]} reference image shows the SAME companion creature/animal — keep its species, coloring, size, and markings identical to that reference, never substituting a different kind of creature or animal.`
     ).join(' ');
-    parts.push({ text: `The FIRST reference image shows the SAME main character — keep their hair, eyes, face, and outfit identical. ${companionLines} New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never any reference image itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing any of them. All reference images are for likeness guidance only and must not appear anywhere in the output image.` });
+    // Age/body-proportion drift confirmed on a real order: with only hair,
+    // eyes, face, and outfit called out, the main character's own apparent
+    // age crept older specifically in busier scenes with several other
+    // reference images in play — nothing here was explicitly protecting how
+    // old/small she should look, only her likeness details.
+    parts.push({ text: `The FIRST reference image shows the SAME main character — keep their hair, eyes, face, outfit, and apparent age/body proportions identical, exactly as young as they appear there, even when other people are also in the scene. ${companionLines} New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never any reference image itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing any of them. All reference images are for likeness guidance only and must not appear anywhere in the output image.` });
   } else {
-    parts.push({ text: `This is the SAME character shown in the reference image — keep hair, eyes, face, and outfit identical. New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never the reference photo itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing it. The reference image is for your likeness guidance only and must not appear anywhere in the output image.` });
+    parts.push({ text: `This is the SAME character shown in the reference image — keep hair, eyes, face, outfit, and apparent age/body proportions identical. New scene: ${scene} Output ONLY this new illustrated scene, drawn fresh in the story's art style — never the reference photo itself, a crop or copy of it, or any inset, thumbnail, frame, or side-by-side panel containing it. The reference image is for your likeness guidance only and must not appear anywhere in the output image.` });
   }
   return parts;
 }
@@ -1958,7 +1971,7 @@ function getSafeScenePromptText(rawPromptText, name, describedNames) {
 
 function buildIllustrationPromptContext(childData, freshOutline, tier) {
   const { name, age, ethnicity, hair, hairLength, hairStyle, eye, city, region, genre, genreStyle, friend, customDetails } = childData;
-  const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye);
+  const charDesc = buildCharDesc(ethnicity, hair, hairLength, hairStyle, eye, age);
   // See getSafeScenePromptText — a two-person-contact moment naming one of
   // these is safe to keep as-is, since each has their own reference image.
   const describedNames = parseIllustrationPeople(customDetails).map((p) => p.name);
@@ -2170,6 +2183,11 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
           { inlineData: { mimeType: "image/png", data: mainCharacterReferenceBytes.toString("base64") } },
           { text: `The attached reference image shows the main character — keep their exact likeness (hair, eyes, face, outfit) identical. Draw a reference sheet showing that SAME character standing beside a NEW creature: ${description}. The creature's size must be clearly accurate relative to the character standing beside it — this image exists specifically to establish that relative scale, so do not draw the creature larger or more imposing than the description calls for just because it looks more striking. Pixar-style 3D glossy render, high production quality, warm and friendly, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body view of both, front-facing, plain neutral background, no additional scene, no action, no text or labels in the image.` },
         ]
+      : (isPerson && mainCharacterReferenceBytes)
+      ? [
+          { inlineData: { mimeType: "image/png", data: mainCharacterReferenceBytes.toString("base64") } },
+          { text: `The attached reference image shows this story's main character — do NOT copy her face, hair, or outfit onto the new person; she is shown only to establish correct relative scale. Draw a reference sheet showing a DIFFERENT, separate supporting character standing beside her: ${description}. Their apparent age, height, and body proportions relative to the main character must clearly and accurately reflect whatever is stated above (an explicit age, or a relative height like "shorter than her"/"the same height as her"/"taller than her") — this image exists specifically to establish that relative scale, so do not default to drawing them adult-sized, or mismatched in age, just because no other anchor was given. Pixar-style 3D glossy render, high production quality, warm and friendly, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body view of both, front-facing, plain neutral background, no additional scene, no action, no text or labels in the image.` },
+        ]
       : isPerson
       ? [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. A supporting character in this story: ${description}.\n\nCharacter reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, front-facing, neutral pose, clear view of face and outfit, plain neutral background. No scene, no other characters, no text or labels in the image.` }]
       : [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly. The ${isInvented ? 'creature' : 'companion'} is: ${description}.\n\n${isInvented ? 'Creature' : 'Companion'} reference sheet, rendered as a stylized cartoon illustration — not a photograph or realistic render. Full body, clear view, plain neutral background. No scene, no other characters, no text or labels in the image.` }];
@@ -2211,7 +2229,7 @@ async function loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx
   const namedPeopleRefs = (await Promise.all(
     parseIllustrationPeople(childData.customDetails).map(async (p) => ({
       name: p.name,
-      bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', undefined, p.name),
+      bytes: await getOrCreateCompanionReference(storyId, p.description, 'person', referenceBytes, p.name),
     }))
   )).filter((p) => p.bytes);
   return { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs };
