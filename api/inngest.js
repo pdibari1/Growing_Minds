@@ -353,6 +353,7 @@ const generateStoryOrder = inngest.createFunction(
             coverUrl = blob.url;
             await saveIllustrationsToRedis(storyId, { '0-0': coverUrl });
             console.log(`Cover generated (4K, real-time)`);
+            await logImageCost(storyId, "cover4K");
           }
           // Every reference used above is already persisted to Blob with its
           // URL cached in Redis (see loadAllReferenceBytes) — returning only
@@ -418,6 +419,7 @@ const generateStoryOrder = inngest.createFunction(
               }
               const jobName = await submitBatchImageJob(items);
               console.log(`Submitted illustration batch job ${jobName} for ${chunk.length} images`);
+              await logImageCost(storyId, "interiorBatch2K", chunk.length);
               jobNames.push(jobName);
             }
             return jobNames;
@@ -544,6 +546,7 @@ const generateStoryOrder = inngest.createFunction(
                   const blob = await put(`illustrations/${storyId}/${key}.png`, verifiedBytes, { access: 'public', contentType: 'image/png' });
                   result[key] = blob.url;
                   console.log(`Image ${key} generated via real-time fallback (2K)`);
+                  await logImageCost(storyId, "interiorRealtime2K");
                 } catch (err) {
                   console.error(`Image ${key} failed (batch + fallback both failed): ${err.message}`);
                   failures.push({ key, error: err.message });
@@ -717,6 +720,7 @@ const generateStoryOrder = inngest.createFunction(
               });
               result[key] = blob.url;
               console.log(`Image ${key} generated with character consistency (Nano Banana Pro, ${isCover ? '4K cover' : '2K'})`);
+              await logImageCost(storyId, isCover ? "cover4K" : "interiorRealtime2K");
             } catch(err) {
               console.error(`Image ${key} failed: ${err.message}`);
               failures.push({ key, error: err.message });
@@ -744,6 +748,14 @@ const generateStoryOrder = inngest.createFunction(
         );
       }
     }
+
+    // Diagnostic only — logs this story's accumulated Gemini/Claude call
+    // counts and a rough dollar estimate (see IMAGE_COST_ESTIMATES) to Vercel
+    // logs. Cumulative with the preview's own cost log, since preview and
+    // full order share one storyId.
+    await step.run("log-cost-estimate", async () => {
+      await logCostSummary(storyId);
+    });
 
     // Step: Build the full book PDF — not attached to any email, just a Blob URL,
     // so there's no attachment-size ceiling to worry about.
@@ -1136,6 +1148,7 @@ const generatePreviewChapters = inngest.createFunction(
         });
         await saveIllustrationsToRedis(storyId, { '0-0': blob.url });
         console.log(`Preview cover uploaded (Nano Banana Pro, 4K): ${blob.url.slice(0, 60)}`);
+        await logImageCost(storyId, "cover4K");
       } catch(e) {
         console.error(`Preview cover failed: ${e.message}`);
         await sendAlertEmail(
@@ -1143,6 +1156,11 @@ const generatePreviewChapters = inngest.createFunction(
           `Gemini image generation failed for the $2.99 preview cover: ${e.message}`
         );
       }
+    });
+
+    // Diagnostic only — see the full-order log-cost-estimate step's comment.
+    await step.run("log-cost-estimate", async () => {
+      await logCostSummary(storyId);
     });
 
     // Generate PDF of 3 chapters
@@ -2037,6 +2055,7 @@ async function verifyAndRetry(initialBytes, regenerate, referenceBytes, peopleIn
   let bytes = initialBytes;
   for (let attempt = 0; attempt <= MAX_VERIFY_RETRIES; attempt++) {
     const check = await verifyIllustrationScale(bytes, referenceBytes, peopleInScene);
+    await logImageCost(storyId, "visionChecks");
     if (check.ok) return bytes;
     if (attempt === MAX_VERIFY_RETRIES) {
       console.error(`Image ${key} still failed scale/age verification after ${MAX_VERIFY_RETRIES} retries, shipping as-is and flagging for review: ${check.issues}`);
@@ -2045,6 +2064,7 @@ async function verifyAndRetry(initialBytes, regenerate, referenceBytes, peopleIn
     }
     console.log(`Image ${key} failed scale/age verification (attempt ${attempt + 1}/${MAX_VERIFY_RETRIES}): ${check.issues} — regenerating`);
     bytes = await regenerate(check.issues);
+    await logImageCost(storyId, "verifyRetries");
   }
   return bytes;
 }
@@ -2405,6 +2425,7 @@ async function getOrCreateCharacterReference(storyId, prompt, fallbackPrompt) {
   });
   await redisRequest("SET", [`charref:${storyId}`, blob.url, "EX", STORY_DATA_TTL]);
   console.log(`Character reference created for ${storyId}: ${blob.url}`);
+  await logImageCost(storyId, "reference1K");
   return gen.bytes;
 }
 
@@ -2484,6 +2505,7 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
     });
     await redisRequest("SET", [redisKey, blob.url, "EX", STORY_DATA_TTL]);
     console.log(`${label} reference created for ${storyId}: ${blob.url}`);
+    await logImageCost(storyId, "reference1K");
     return gen.bytes;
   } catch (e) {
     console.error(`${label} reference generation failed for ${storyId}, falling back to text-only ${label} policy: ${e.message}`);
@@ -2539,6 +2561,7 @@ async function getOrCreateRoomReference(storyId, settingText) {
     });
     await redisRequest("SET", [redisKey, blob.url, "EX", STORY_DATA_TTL]);
     console.log(`Room reference created for ${storyId} (${slug}): ${blob.url}`);
+    await logImageCost(storyId, "room1K");
     return gen.bytes;
   } catch (e) {
     console.error(`Room reference generation failed for ${storyId} (${slug}), falling back to text-only setting: ${e.message}`);
@@ -3325,6 +3348,62 @@ async function getFlaggedIllustrations(storyId) {
   } catch (e) {
     console.error(`Failed to read flagged illustrations for ${storyId}: ${e.message}`);
     return [];
+  }
+}
+
+// ════════════════════════════════════════════
+// GEMINI IMAGE COST TRACKING (diagnostic logging only)
+// ════════════════════════════════════════════
+//
+// Rough per-image Gemini cost estimates, sourced from the pricing note in
+// getStoryTier's comment (confirmed against real orders for 2K real-time/
+// batch and 4K real-time — $0.134 / $0.067 / $0.24 respectively). Reference
+// and room images (1K) have no confirmed per-image rate recorded anywhere in
+// this codebase — the value here is an estimate, not a confirmed price. A
+// verifier-triggered retry (verifyRetries) always regenerates through the
+// real-time path (see verifyAndRetry), so it's priced at the 2K real-time
+// rate even when the original attempt being retried was the 4K cover —
+// slightly imprecise for a retried cover, close enough for an
+// order-of-magnitude estimate. visionChecks (the Claude vision calls that
+// verifyIllustrationScale makes) are counted but never priced here — that's
+// a separate Anthropic bill, not Gemini, and this file has no Claude
+// per-call cost estimate recorded anywhere to reuse.
+const IMAGE_COST_ESTIMATES = {
+  reference1K: 0.05,
+  room1K: 0.05,
+  cover4K: 0.24,
+  interiorBatch2K: 0.067,
+  interiorRealtime2K: 0.134,
+  verifyRetries: 0.134,
+};
+
+async function logImageCost(storyId, category, count = 1) {
+  try {
+    await redisRequest("HINCRBY", [`costlog:${storyId}`, category, count]);
+    await redisRequest("EXPIRE", [`costlog:${storyId}`, STORY_DATA_TTL]);
+  } catch (e) {
+    console.error(`Failed to log image cost (${category}) for ${storyId}: ${e.message}`);
+  }
+}
+
+// Reads back every category logged for this story (preview + full order
+// share one storyId, so this is cumulative across both) and logs a single
+// line with per-category counts and a total dollar estimate — see
+// IMAGE_COST_ESTIMATES for what's exact vs. approximate. Only reflects
+// generations made AFTER this logging existed; it can't reconstruct cost
+// from before this was added.
+async function logCostSummary(storyId) {
+  try {
+    const raw = await redisRequest("HGETALL", [`costlog:${storyId}`]);
+    const counts = {};
+    for (let i = 0; i < (raw || []).length; i += 2) counts[raw[i]] = parseInt(raw[i + 1], 10) || 0;
+    let total = 0;
+    for (const [category, rate] of Object.entries(IMAGE_COST_ESTIMATES)) {
+      total += (counts[category] || 0) * rate;
+    }
+    console.log(`Gemini cost estimate for ${storyId}: ${JSON.stringify(counts)} (visionChecks is Claude/Anthropic, excluded from the $ total) ≈ $${total.toFixed(2)}`);
+  } catch (e) {
+    console.error(`Failed to read cost summary for ${storyId}: ${e.message}`);
   }
 }
 
