@@ -338,13 +338,14 @@ const generateStoryOrder = inngest.createFunction(
           if (coverUrl) {
             console.log(`Cover reused from preview: ${coverUrl.slice(0, 60)}`);
           } else {
-            const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene('0-0');
+            const { scenePrompt, fallbackScenePrompt, promptText, imageSetting, isRecurringSetting } = promptCtx.buildScene('0-0');
             const coverImageConfig = { aspectRatio: "3:4", imageSize: "4K" };
-            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+            const roomBytes = isRecurringSetting ? await getOrCreateRoomReference(storyId, imageSetting) : null;
+            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
             const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
             const regenerate = async (issues) => {
               const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
-              const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+              const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
               return retryGen.bytes;
             };
             const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, '0-0');
@@ -401,14 +402,20 @@ const generateStoryOrder = inngest.createFunction(
             const { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs } = await loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx);
             const jobNames = [];
             for (const chunk of chunks) {
-              const items = chunk.map((key) => {
-                const { scenePrompt } = promptCtx.buildScene(key);
-                return {
+              // Sequential, not Promise.all — so two keys sharing a brand-new
+              // recurring setting don't both miss getOrCreateRoomReference's
+              // Redis cache at once and each generate their own (redundant,
+              // not incorrect, but wasted) room reference.
+              const items = [];
+              for (const key of chunk) {
+                const { scenePrompt, imageSetting, isRecurringSetting } = promptCtx.buildScene(key);
+                const roomBytes = isRecurringSetting ? await getOrCreateRoomReference(storyId, imageSetting) : null;
+                items.push({
                   key,
-                  parts: buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs),
+                  parts: buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes),
                   imageConfig: { aspectRatio: "4:3", imageSize: "2K" },
-                };
-              });
+                });
+              }
               const jobName = await submitBatchImageJob(items);
               console.log(`Submitted illustration batch job ${jobName} for ${chunk.length} images`);
               jobNames.push(jobName);
@@ -467,12 +474,16 @@ const generateStoryOrder = inngest.createFunction(
                   for (const key of chunkKeys) {
                     const r = results.get(key);
                     if (r?.bytes) {
-                      const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene(key);
+                      const { scenePrompt, fallbackScenePrompt, promptText, imageSetting, isRecurringSetting } = promptCtx.buildScene(key);
                       const batchImageConfig = { aspectRatio: "4:3", imageSize: "2K" };
                       const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
                       const regenerate = async (issues) => {
+                        // Already created (cache hit) during submit-illustration-batch
+                        // for this same key if its setting recurs — this just
+                        // re-fetches it for the retry.
+                        const roomBytes = isRecurringSetting ? await getOrCreateRoomReference(storyId, imageSetting) : null;
                         const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
-                        const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, batchImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                        const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, batchImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
                         return retryGen.bytes;
                       };
                       const verifiedBytes = await verifyAndRetry(r.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
@@ -519,13 +530,14 @@ const generateStoryOrder = inngest.createFunction(
               const failures = [];
               for (const key of stillMissing) {
                 try {
-                  const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene(key);
+                  const { scenePrompt, fallbackScenePrompt, promptText, imageSetting, isRecurringSetting } = promptCtx.buildScene(key);
                   const fallbackImageConfig = { aspectRatio: "4:3", imageSize: "2K" };
-                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                  const roomBytes = isRecurringSetting ? await getOrCreateRoomReference(storyId, imageSetting) : null;
+                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
                   const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
                   const regenerate = async (issues) => {
                     const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
-                    const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                    const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
                     return retryGen.bytes;
                   };
                   const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
@@ -648,6 +660,20 @@ const generateStoryOrder = inngest.createFunction(
             }))
           )).filter((p) => p.bytes);
 
+          // Settings that recur across 2+ images anywhere in the book — see
+          // getOrCreateRoomReference for why only these get a persisted room
+          // reference.
+          const settingCounts = new Map();
+          freshOutline.forEach((c) => {
+            (c?.imageSettings || []).forEach((s) => {
+              if (!s) return;
+              settingCounts.set(s, (settingCounts.get(s) || 0) + 1);
+            });
+          });
+          const recurringSettings = new Set(
+            [...settingCounts.entries()].filter(([, n]) => n >= 2).map(([s]) => s)
+          );
+
           for (const key of keys) {
             const [ciStr, subStr] = key.split('-');
             const ci = Number(ciStr);
@@ -675,11 +701,12 @@ const generateStoryOrder = inngest.createFunction(
             try {
               const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
               const imgConfig = isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" };
-              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+              const roomBytes = (imageSetting && recurringSettings.has(imageSetting)) ? await getOrCreateRoomReference(storyId, imageSetting) : null;
+              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
               const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
               const regenerate = async (issues) => {
                 const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
-                const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
                 return retryGen.bytes;
               };
               const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
@@ -1092,7 +1119,17 @@ const generatePreviewChapters = inngest.createFunction(
           }))
         )).filter((p) => p.bytes);
         const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment about to begin their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${getCoverMoodPolicy()}${clothingOverride}`;
-        const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+        // Settings that recur across 2+ of the preview's own chapters — see
+        // getOrCreateRoomReference. This outline is the SAME one the full
+        // order reuses verbatim on upgrade (see generate-outline's cache
+        // check), so a reference created here is still correctly keyed and
+        // reused later for any full-order scene sharing this exact setting.
+        const previewSettingCounts = new Map();
+        outline.forEach((c) => {
+          (c?.imageSettings || []).forEach((s) => { if (s) previewSettingCounts.set(s, (previewSettingCounts.get(s) || 0) + 1); });
+        });
+        const roomBytes = (imageSetting && previewSettingCounts.get(imageSetting) >= 2) ? await getOrCreateRoomReference(storyId, imageSetting) : null;
+        const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes);
         const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, {
           access: 'public',
           contentType: 'image/png'
@@ -1522,7 +1559,7 @@ Return ONLY a valid JSON array of EXACTLY ${tier.chapCount} objects. Each object
 - "carriesForward": one sentence naming the specific problem, goal, question, or emotion carried over from the previous chapter that drives this chapter's events (for Chapter 1, describe the everyday-world hook that pulls the reader in instead)
 - "summary": 2-3 sentence summary of what happens, written so it clearly follows from "carriesForward" rather than starting a fresh, disconnected scene
 - "imagePrompts": an array of EXACTLY ${tier.imagesPerChap} one-sentence description(s) of key visual moments in this chapter${tier.imagesPerChap > 1 ? ` — prefer genuinely DIFFERENT beats from this chapter's events (e.g. an early moment, a middle moment, a later moment) over minor variations of one pose` : ''}. Every single one must describe something that actually happens in THIS chapter's own events, grounded in its summary above — never a scene from a later chapter, a preview of an adventure still to come, or generic adventure/magical imagery invented just to fill a slot. If this chapter's real events don't contain ${tier.imagesPerChap} genuinely distinct visual beats (a short, quiet chapter early in the book, say, before the adventure has ignited), it's better to show two different moments or angles of the SAME real event than to invent something that isn't actually in the chapter. Each one written as ${name} actively mid-action or mid-discovery (leaning forward, reaching, running, pointing, reacting) with a clear direction of gaze — never ${name} simply standing, posing, or smiling at the viewer. PEOPLE IN FRAME: a named person who has an explicit physical description in the "Illustration details" lines within the custom details below (an illustrator can draw them reliably from that) may appear directly in this visual description, including interacting with ${name} — write what they're doing together naturally, by name. Anyone else — anyone without a physical description given there, including unnamed classmates, teachers, or background figures — must still be left out of this visual description entirely: describe ONLY ${name} and the setting/action. If a moment involves one of these undescribed people, frame it as ${name}'s own reaction or action in response to them (what ${name} is doing, reaching for, looking at) rather than describing that person's presence, face, or appearance — an illustrator cannot draw a real, undescribed person's likeness from a chapter summary alone. This also means avoiding any action that implies a second UNDESCRIBED body in frame even without naming one — a high five, a hug, holding hands, and similar two-person contact with someone who has no description. Describe ${name}'s own gesture or expression alone instead (reaching a hand out, a wide smile, a relieved exhale) — if the moment truly only makes sense with two people pictured together and neither has a description, pick a different beat from the chapter instead.
-- "imageSettings": an array of EXACTLY ${tier.imagesPerChap} short phrases, one per imagePrompt in the same order — each naming that image's specific physical location, time of day, and weather/season (e.g. "the snowy field behind school, late winter afternoon, overcast" or "Julianna's kitchen, morning, warm indoor light"). CRITICAL: when two or more of this chapter's images depict beats of what is really one continuous scene (the same characters, the same conversation or magical event, only seconds or minutes apart), their imageSettings entries must be the EXACT SAME STRING, copied verbatim — not just similar wording. Only use a different imageSettings string when the story has genuinely moved to a different place or time (a real scene change, a time skip). This is a separate, short, factual phrase — not a restatement of the action in imagePrompts.
+- "imageSettings": an array of EXACTLY ${tier.imagesPerChap} short phrases, one per imagePrompt in the same order — each naming that image's specific physical location, time of day, and weather/season (e.g. "the snowy field behind school, late winter afternoon, overcast" or "Julianna's kitchen, morning, warm indoor light"). CRITICAL: when two or more of this chapter's images depict beats of what is really one continuous scene (the same characters, the same conversation or magical event, only seconds or minutes apart), their imageSettings entries must be the EXACT SAME STRING, copied verbatim — not just similar wording. Only use a different imageSettings string when the story has genuinely moved to a different place or time (a real scene change, a time skip). This is a separate, short, factual phrase — not a restatement of the action in imagePrompts. CROSS-CHAPTER RECURRING SETTING RULE: this same requirement also applies ACROSS THE WHOLE BOOK, not just within one chapter — whenever a later chapter's image returns to the same real-world location already used earlier (${name}'s bedroom, kitchen, classroom, etc.), at the same time of day/season, its imageSettings string for that image must be the EXACT SAME STRING as the earlier chapter's, copied verbatim, down to every physical detail (wall color, furniture, layout) — never a freshly reworded description of "the same" room. Decide each such recurring location's one canonical descriptive phrase the first time it's used, specific and concrete enough that an illustrator could redraw the identical room from the words alone (e.g. "Julianna's bedroom — pale yellow walls, a white canopy bed with a star-quilted blanket, a round braided rug, a window seat with striped cushions, morning light"), and reuse that exact phrase verbatim every time the story returns to that same room at that same time of day. Only write a new, equally concrete phrase for that same room when the story has genuinely moved to a different time of day there (e.g. the same bedroom at night) — and still reuse THAT phrase verbatim for every later image at that room/time combination. A genuinely different room (a different room in the same house, a different building) needs its own distinct, equally concrete phrase, reused the same way whenever it recurs.
 
 The Chapter 1 object only must ALSO include:
 - "bookSubtitle": a short, distinctive 2-4 word title capturing THIS story's specific invented adventure or hook (e.g. "Balloon Blaster," "The Whispering Woods," "Rocket to the Stars") — it becomes the book's title as "${name} and the [bookSubtitle]." It must be specific to what actually happens in this story, never a generic phrase like "Big Adventure" and never just a restatement of the milestone (${milestone}).
@@ -1778,13 +1815,13 @@ function callGeminiImageOnce(parts, imageConfig) {
 // trip it. Without a retry, that chapter silently ships with no illustration
 // at all. Retrying once with a generic, unmistakably safe scene (same
 // character/setting, no specific action) recovers an image instead.
-async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs) {
+async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes) {
   try {
-    return await callGeminiImage(buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs), imageConfig);
+    return await callGeminiImage(buildCharacterParts(referenceBytes, scenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes), imageConfig);
   } catch (err) {
     if (!err.message.includes("PROHIBITED_CONTENT")) throw err;
     console.log(`Scene blocked by Gemini safety filter (PROHIBITED_CONTENT) — retrying with a generic fallback scene`);
-    return await callGeminiImage(buildCharacterParts(referenceBytes, fallbackScenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs), imageConfig);
+    return await callGeminiImage(buildCharacterParts(referenceBytes, fallbackScenePrompt, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes), imageConfig);
   }
 }
 
@@ -1804,7 +1841,7 @@ async function callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbac
 // out a different-looking creature in almost every scene, and again where a
 // story-invented unicorn (not the established companion, which was a cat)
 // did the same thing.
-function buildCharacterParts(referenceBytes, scene, companionBytes, inventedCompanionBytes, namedPeopleRefs) {
+function buildCharacterParts(referenceBytes, scene, companionBytes, inventedCompanionBytes, namedPeopleRefs, roomBytes) {
   const parts = [
     { inlineData: { mimeType: "image/png", data: referenceBytes.toString("base64") } },
   ];
@@ -1818,22 +1855,32 @@ function buildCharacterParts(referenceBytes, scene, companionBytes, inventedComp
   // or friend) who has an explicit physical description — same reasoning as
   // the companion/creature references: without one, Gemini has no visual
   // memory of that specific person across separate scene calls and drifts,
-  // even with their description repeated in text every time.
+  // even with their description repeated in text every time. roomBytes (see
+  // getOrCreateRoomReference) is the same idea applied to a recurring SETTING
+  // instead of a character — only passed in when this exact scene's location
+  // (by its code-enforced imageSettings string, see buildScene) recurs
+  // elsewhere in the book, confirmed on a real order to otherwise render as a
+  // visibly different room (bed frame, wall color, layout) every time, with
+  // no visual memory across the separate, stateless generation calls that
+  // text repetition alone can't fix.
   const companions = [
     companionBytes && { bytes: companionBytes, isScaleReference: false },
     inventedCompanionBytes && { bytes: inventedCompanionBytes, isScaleReference: true },
     ...(namedPeopleRefs || []).map((p) => ({ bytes: p.bytes, isPerson: true, name: p.name })),
+    roomBytes && { bytes: roomBytes, isRoom: true },
   ].filter(Boolean);
   if (companions.length > 0) {
     companions.forEach((c) => {
       parts.push({ inlineData: { mimeType: "image/png", data: c.bytes.toString("base64") } });
     });
-    const ordinals = ['SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', 'EIGHTH'];
+    const ordinals = ['SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', 'EIGHTH', 'NINTH'];
     const companionLines = companions.map((c, i) =>
       c.isScaleReference
         ? `The ${ordinals[i]} reference image shows the main character standing beside the SAME companion creature, included ONLY to establish that creature's correct size relative to the character — keep the creature's species, coloring, markings, and its scale relative to the character identical to how it appears there, never larger or smaller. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
         : c.isPerson
         ? `The ${ordinals[i]} reference image shows ${c.name} standing beside the main character, included so ${c.name}'s correct age/size relative to the main character is clear — whenever ${c.name} appears in the new scene, keep their hair, eyes, face, outfit, and their apparent age/body proportions (including their size relative to the main character) identical to how ${c.name} (not the main character) appears there. Do NOT use this image for the main character's own likeness (use the FIRST reference image for that) and do not draw a second copy of the main character in the new scene.`
+        : c.isRoom
+        ? `The ${ordinals[i]} reference image shows this scene's room/setting, empty and with no characters in it, included ONLY to fix what this exact location looks like — keep its layout, wall color, furniture, and fixtures identical to that reference, regardless of who appears in the new scene or what they're doing there. Do NOT use this image for any character's likeness and do not draw it as an inset or copy — only redraw the same space with the new scene's characters and action in it.`
         : `The ${ordinals[i]} reference image shows the SAME companion creature/animal — keep its species, coloring, size, and markings identical to that reference, never substituting a different kind of creature or animal.`
     ).join(' ');
     // Age/body-proportion drift confirmed on a real order: with only hair,
@@ -2239,6 +2286,20 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
   const referencePrompt = `${getReferenceSheetStyle(age)} The main character is ${charDesc}.`;
   const fallbackReferencePrompt = `${getReferenceSheetStyle(age)} The main character is ${charDesc}.`;
 
+  // Settings that recur across 2+ images anywhere in the book — see
+  // getOrCreateRoomReference for why only these get a persisted room
+  // reference. Computed once per story rather than per image.
+  const settingCounts = new Map();
+  freshOutline.forEach((chap) => {
+    (chap?.imageSettings || []).forEach((s) => {
+      if (!s) return;
+      settingCounts.set(s, (settingCounts.get(s) || 0) + 1);
+    });
+  });
+  const recurringSettings = new Set(
+    [...settingCounts.entries()].filter(([, n]) => n >= 2).map(([s]) => s)
+  );
+
   return {
     referencePrompt,
     fallbackReferencePrompt,
@@ -2268,8 +2329,12 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
       // promptText (scene-only, before characterPolicy's full cast-list text
       // is appended) is returned so callers can detect which named people
-      // actually appear in THIS scene — see detectPeopleInScene.
-      return { scenePrompt, fallbackScenePrompt, isCover, promptText };
+      // actually appear in THIS scene — see detectPeopleInScene. imageSetting
+      // and isRecurringSetting let callers fetch/attach a room reference
+      // (see getOrCreateRoomReference) only for a setting that actually
+      // recurs elsewhere in the book.
+      const isRecurringSetting = !!imageSetting && recurringSettings.has(imageSetting);
+      return { scenePrompt, fallbackScenePrompt, isCover, promptText, imageSetting, isRecurringSetting };
     },
   };
 }
@@ -2422,6 +2487,61 @@ async function getOrCreateCompanionReference(storyId, description, kind = 'compa
     return gen.bytes;
   } catch (e) {
     console.error(`${label} reference generation failed for ${storyId}, falling back to text-only ${label} policy: ${e.message}`);
+    return null;
+  }
+}
+
+function slugifySetting(text) {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-+|-+$)/g, '').slice(0, 60);
+}
+
+// One reference image per RECURRING setting/room (bedroom, kitchen,
+// classroom, etc.) — same pattern and same reason as the character/companion
+// references above, applied to a place instead of a person. Confirmed on a
+// real order: without this, a room reused across several chapters (the same
+// bedroom, the same kitchen) rendered as several visibly different rooms —
+// different bed frame, wall color, layout — each time, because every
+// generation call is independent and stateless, and repeating the same text
+// description (imageSettings, see buildIllustrationPromptContext) only
+// guarantees the WORDS match, not that two separate renders from those words
+// agree on specifics neither the words nor the model's own memory pin down.
+// Only called for a setting that buildIllustrationPromptContext's
+// recurringSettings has already determined appears 2+ times across the
+// book — attaching a room reference to a one-off setting would just be an
+// extra reference image for no consistency benefit, and this session's own
+// age-drift investigation confirmed more reference images per call can make
+// OTHER consistency (who's in the scene) measurably worse, not better.
+// Keyed by a slug of the imageSettings string itself rather than a separate
+// structured field — the outline prompt's SCENE CONTINUITY rule already
+// requires that exact string to be reused verbatim for the same real-world
+// location, so it doubles as a free, book-wide-unique setting key.
+async function getOrCreateRoomReference(storyId, settingText) {
+  if (!settingText) return null;
+  const slug = slugifySetting(settingText);
+  const redisKey = `roomref:${storyId}:${slug}`;
+  const existingUrl = await redisRequest("GET", [redisKey]);
+  if (existingUrl) {
+    try {
+      return await fetchImageBytes(existingUrl);
+    } catch (e) {
+      console.error(`Failed to fetch existing room reference (${slug}), regenerating: ${e.message}`);
+    }
+  }
+  try {
+    const parts = [{ text: `Pixar-style 3D glossy render, high production quality, warm and friendly, rendered as a stylized cartoon illustration — not a photograph or realistic render. An empty interior/setting reference showing only the space itself, no people, no characters, no animals: ${settingText}.\n\nSetting reference sheet. Wide, clear view of the space, plain even lighting, no text or labels in the image.` }];
+    // "1K" — same reasoning as every other reference image in this file: never
+    // customer-facing, only a likeness/layout guide re-embedded in every later
+    // call that reuses this setting.
+    const gen = await callGeminiImage(parts, { aspectRatio: "4:3", imageSize: "1K" });
+    const blob = await put(`illustrations/${storyId}/room-reference-${slug}.png`, gen.bytes, {
+      access: 'public',
+      contentType: 'image/png'
+    });
+    await redisRequest("SET", [redisKey, blob.url, "EX", STORY_DATA_TTL]);
+    console.log(`Room reference created for ${storyId} (${slug}): ${blob.url}`);
+    return gen.bytes;
+  } catch (e) {
+    console.error(`Room reference generation failed for ${storyId} (${slug}), falling back to text-only setting: ${e.message}`);
     return null;
   }
 }
