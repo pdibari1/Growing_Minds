@@ -338,9 +338,17 @@ const generateStoryOrder = inngest.createFunction(
           if (coverUrl) {
             console.log(`Cover reused from preview: ${coverUrl.slice(0, 60)}`);
           } else {
-            const { scenePrompt, fallbackScenePrompt } = promptCtx.buildScene('0-0');
-            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "3:4", imageSize: "4K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
-            const blob = await put(`illustrations/${storyId}/0-0.png`, gen.bytes, { access: 'public', contentType: 'image/png' });
+            const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene('0-0');
+            const coverImageConfig = { aspectRatio: "3:4", imageSize: "4K" };
+            const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+            const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
+            const regenerate = async (issues) => {
+              const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
+              const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, coverImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+              return retryGen.bytes;
+            };
+            const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, '0-0');
+            const blob = await put(`illustrations/${storyId}/0-0.png`, verifiedBytes, { access: 'public', contentType: 'image/png' });
             coverUrl = blob.url;
             await saveIllustrationsToRedis(storyId, { '0-0': coverUrl });
             console.log(`Cover generated (4K, real-time)`);
@@ -421,6 +429,13 @@ const generateStoryOrder = inngest.createFunction(
             if (terminalChunks.size === batchJobNames.length) break;
             await step.sleep(`batch-poll-wait-${i}`, POLL_SCHEDULE[i]);
             const pollResults = await step.run(`batch-poll-check-${i}`, async () => {
+              // Loaded once per poll round (cheap cache hits — see
+              // loadAllReferenceBytes), not per chunk/key, since neither
+              // varies across this round's images. Used below to verify each
+              // newly-saved image's age/size against its references before
+              // accepting it — see verifyAndRetry.
+              const promptCtx = buildIllustrationPromptContext(childData, freshOutline, tier);
+              const { referenceBytes, companionBytes, inventedCompanionBytes, namedPeopleRefs } = await loadAllReferenceBytes(storyId, childData, freshOutline, promptCtx);
               const out = [];
               for (let idx = 0; idx < batchJobNames.length; idx++) {
                 if (terminalChunks.has(idx)) continue;
@@ -452,7 +467,16 @@ const generateStoryOrder = inngest.createFunction(
                   for (const key of chunkKeys) {
                     const r = results.get(key);
                     if (r?.bytes) {
-                      const blob = await put(`illustrations/${storyId}/${key}.png`, r.bytes, { access: 'public', contentType: 'image/png' });
+                      const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene(key);
+                      const batchImageConfig = { aspectRatio: "4:3", imageSize: "2K" };
+                      const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
+                      const regenerate = async (issues) => {
+                        const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
+                        const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, batchImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                        return retryGen.bytes;
+                      };
+                      const verifiedBytes = await verifyAndRetry(r.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
+                      const blob = await put(`illustrations/${storyId}/${key}.png`, verifiedBytes, { access: 'public', contentType: 'image/png' });
                       toSave[key] = blob.url;
                       saved.push(key);
                     }
@@ -495,9 +519,17 @@ const generateStoryOrder = inngest.createFunction(
               const failures = [];
               for (const key of stillMissing) {
                 try {
-                  const { scenePrompt, fallbackScenePrompt } = promptCtx.buildScene(key);
-                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
-                  const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, { access: 'public', contentType: 'image/png' });
+                  const { scenePrompt, fallbackScenePrompt, promptText } = promptCtx.buildScene(key);
+                  const fallbackImageConfig = { aspectRatio: "4:3", imageSize: "2K" };
+                  const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                  const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
+                  const regenerate = async (issues) => {
+                    const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
+                    const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, fallbackImageConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                    return retryGen.bytes;
+                  };
+                  const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
+                  const blob = await put(`illustrations/${storyId}/${key}.png`, verifiedBytes, { access: 'public', contentType: 'image/png' });
                   result[key] = blob.url;
                   console.log(`Image ${key} generated via real-time fallback (2K)`);
                 } catch (err) {
@@ -642,9 +674,17 @@ const generateStoryOrder = inngest.createFunction(
 
             try {
               const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
-              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" }, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+              const imgConfig = isCover ? { aspectRatio: "3:4", imageSize: "4K" } : { aspectRatio: "4:3", imageSize: "2K" };
+              const gen = await callGeminiImageWithSafeRetry(referenceBytes, scenePrompt, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+              const peopleInScene = detectPeopleInScene(promptText, namedPeopleRefs);
+              const regenerate = async (issues) => {
+                const correctedScene = `${scenePrompt}\n\nIMPORTANT CORRECTION — a previous attempt at this exact scene got this wrong: ${issues} Make sure every character's apparent age and size relative to each other matches their reference images exactly.`;
+                const retryGen = await callGeminiImageWithSafeRetry(referenceBytes, correctedScene, fallbackScenePrompt, imgConfig, companionBytes, inventedCompanionBytes, namedPeopleRefs);
+                return retryGen.bytes;
+              };
+              const verifiedBytes = await verifyAndRetry(gen.bytes, regenerate, referenceBytes, peopleInScene, storyId, key);
 
-              const blob = await put(`illustrations/${storyId}/${key}.png`, gen.bytes, {
+              const blob = await put(`illustrations/${storyId}/${key}.png`, verifiedBytes, {
                 access: 'public',
                 contentType: 'image/png'
               });
@@ -727,10 +767,23 @@ const generateStoryOrder = inngest.createFunction(
       const approveUrl = `https://www.growingminds.io/api/approve-print?storyId=${encodeURIComponent(storyId)}&token=${token}`;
       const { friend, city, region, milestone, age, genre, ethnicity } = childData;
 
+      // Images that failed automatic age/size verification even after retries
+      // (see verifyAndRetry) — surfaced here so the human reviewer checks just
+      // these pages closely instead of the whole book.
+      const flagged = await getFlaggedIllustrations(storyId);
+      let flaggedUrls = {};
+      if (flagged.length > 0) {
+        const allUrls = await getIllustrationsFromRedis(storyId);
+        flaggedUrls = flagged.reduce((acc, f) => {
+          acc[f.key] = allUrls[f.key];
+          return acc;
+        }, {});
+      }
+
       const { data, error } = await resend.emails.send({
         from: process.env.RESEND_FROM_EMAIL || "Growing Minds <stories@growingminds.io>",
         to: process.env.ADMIN_ALERT_EMAIL || "hello@growingminds.io",
-        subject: `📖 Review needed — ${childName}'s book (${printQuality || 'standard'})`,
+        subject: `${flagged.length > 0 ? `⚠️ ${flagged.length} image${flagged.length > 1 ? 's' : ''} flagged — ` : '📖 '}Review needed — ${childName}'s book (${printQuality || 'standard'})`,
         html: `
           <div style="font-family:sans-serif;max-width:600px;margin:0 auto;color:#1a2e1f;">
             <div style="background:#2d6a4f;padding:1.5rem 2rem;border-radius:12px 12px 0 0;">
@@ -751,6 +804,13 @@ const generateStoryOrder = inngest.createFunction(
               <div style="margin-bottom:1.5rem;">
                 <div style="font-size:.8rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#6b8f71;margin-bottom:.4rem;">Full intake answers</div>
                 <div style="background:#f0faf3;border-left:3px solid #52b788;padding:.85rem 1rem;border-radius:0 8px 8px 0;font-size:.9rem;line-height:1.5;white-space:pre-wrap;">${customDetails.slice(0, 2000)}</div>
+              </div>` : ''}
+              ${flagged.length > 0 ? `
+              <div style="margin-bottom:1.5rem;">
+                <div style="font-size:.8rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#b91c1c;margin-bottom:.4rem;">⚠️ Flagged by automatic review — check these first</div>
+                <div style="background:#fef2f2;border-left:3px solid #b91c1c;padding:.85rem 1rem;border-radius:0 8px 8px 0;font-size:.9rem;line-height:1.6;">
+                  ${flagged.map((f) => `<div style="margin-bottom:.5rem;"><strong>Image ${f.key}</strong>${flaggedUrls[f.key] ? ` — <a href="${flaggedUrls[f.key]}" style="color:#b91c1c;">view</a>` : ''}<br>${f.issues || '(no detail)'}</div>`).join('')}
+                </div>
               </div>` : ''}
               <p style="margin:0 0 1.25rem;"><a href="${fullPdfUrl}" style="color:#2d6a4f;font-weight:700;">📄 Open the full book PDF →</a></p>
               <p style="color:#6b7280;font-size:.85rem;margin-bottom:1.5rem;">Check the story and illustrations against the details above — especially anything the model could invent (companion animal species, appearance, named people).</p>
@@ -1789,6 +1849,160 @@ function buildCharacterParts(referenceBytes, scene, companionBytes, inventedComp
 }
 
 // ════════════════════════════════════════════
+// ILLUSTRATION AGE/SIZE VERIFICATION
+// ════════════════════════════════════════════
+//
+// Confirmed on a real order: a named secondary character (5 years old per
+// intake, described only as "shorter than" the main character) rendered at
+// roughly two-thirds the main character's height in a scene — a toddler-vs-
+// 5-year-old mismatch, not "a bit shorter." A broad "review this book for
+// continuity issues" pass by two general-purpose AI assistants both missed
+// it, and even a deliberate side-by-side look at that one image read as
+// "looks fine" until actual pixel height ratios were measured by hand. A
+// holistic "does this look consistent" question isn't reliable enough on its
+// own — verifyIllustrationScale below forces an explicit numeric estimate
+// instead, the same way measuring (not eyeballing) is what actually caught
+// the real error.
+
+// Which of a story's named-person references are actually relevant to THIS
+// scene — characterPolicy's prompt text lists every described person's
+// appearance regardless of whether they appear in a given scene, so matching
+// against the full scenePrompt would flag every person on every page.
+// promptText (the raw, scene-specific description from the outline, before
+// characterPolicy/companionPolicy/setting are appended — see buildScene and
+// the non-batch path below) only mentions someone when they're actually part
+// of this moment.
+function detectPeopleInScene(promptText, namedPeopleRefs) {
+  if (!promptText || !namedPeopleRefs || namedPeopleRefs.length === 0) return [];
+  return namedPeopleRefs.filter((p) => {
+    const escaped = p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(promptText);
+  });
+}
+
+// Same Anthropic Messages API as callClaude, but with image content blocks
+// for visual verification. Reference images and generated illustrations are
+// already PNG Buffers everywhere else in this file.
+function callClaudeVision(imageBuffers, promptText, maxTokens = 500) {
+  const content = [
+    ...imageBuffers.map((buf) => ({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: buf.toString("base64") },
+    })),
+    { type: "text", text: promptText },
+  ];
+  const payload = JSON.stringify({
+    model: "claude-sonnet-4-6",
+    max_tokens: maxTokens,
+    messages: [{ role: "user", content }],
+  });
+
+  return new Promise((resolve, reject) => {
+    const options = {
+      hostname: "api.anthropic.com",
+      port: 443,
+      path: "/v1/messages",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+        "x-api-key": process.env.ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+      },
+      timeout: 120000,
+    };
+
+    const req = https.request(options, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        try {
+          const data = JSON.parse(body);
+          if (data.error) return reject(new Error(data.error.message));
+          resolve(data.content[0].text.trim());
+        } catch (e) {
+          reject(new Error("Claude vision parse error: " + body.slice(0, 300)));
+        }
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => reject(new Error("Claude vision timeout")));
+    req.write(payload);
+    req.end();
+  });
+}
+
+// Checks one freshly generated scene image against the main character's own
+// reference portrait (age) and, for any named person who actually appears in
+// this scene, their own reference (relative size/age to the main character —
+// see getOrCreateCompanionReference's isPerson branch, which generates that
+// reference standing beside the main character specifically to fix this
+// relationship). Asks for an explicit height-ratio estimate rather than a
+// yes/no "does this look right" — see the module comment above for why.
+async function verifyIllustrationScale(imageBytes, referenceBytes, peopleInScene) {
+  const images = [referenceBytes, ...peopleInScene.map((p) => p.bytes), imageBytes];
+  const lastIdx = images.length;
+  const peopleList = peopleInScene
+    .map((p, i) => `- ${p.name}: reference image ${i + 2} (shows ${p.name} standing beside the main character, fixing ${p.name}'s correct height/age relative to her)`)
+    .join('\n');
+
+  const prompt = `You are checking a children's book illustration for a character AGE/SIZE consistency error — not general art quality or anything else.
+
+Image 1 is a reference portrait of this story's main character alone, showing her correct age and body proportions.
+${peopleInScene.length ? `${peopleList}\n` : ''}Image ${lastIdx} is a brand-new story scene that should show the main character${peopleInScene.length ? `, and may also show: ${peopleInScene.map((p) => p.name).join(', ')}` : ''}.
+
+Check image ${lastIdx} against the reference(s):
+
+1. MAIN CHARACTER AGE — does the main character's face shape, cheek roundness, and eye-to-face proportions in image ${lastIdx} match how young she looks in image 1? Note specifically if she looks noticeably OLDER (longer/narrower face, more adult proportions) there than in image 1.
+${peopleInScene.length ? `2. RELATIVE SIZE — for anyone listed above who actually appears in image ${lastIdx} alongside the main character, estimate their standing height there as a fraction of the main character's height (e.g. "Polly: about 0.7x Julianna's height"), based on head-to-foot extent, accounting for any genuine difference in how far back they're standing from the camera. Compare that fraction to how they appear relative to her in their own reference image. Flag anything more than roughly 15-20% off from their reference relationship.` : ''}
+
+Respond with ONLY compact JSON, no other text: {"ok": true or false, "issues": "<empty string if ok, otherwise one short sentence per problem found, naming the character and the specific mismatch>"}`;
+
+  let raw;
+  try {
+    raw = await callClaudeVision(images, prompt, 400);
+  } catch (e) {
+    console.error(`Illustration verification call failed, shipping image unverified: ${e.message}`);
+    return { ok: true, issues: "" };
+  }
+  try {
+    const match = raw.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(match ? match[0] : raw);
+    return { ok: parsed.ok !== false, issues: parsed.issues || "" };
+  } catch (e) {
+    console.error(`Illustration verification returned unparseable response, shipping image unverified: ${raw.slice(0, 200)}`);
+    return { ok: true, issues: "" };
+  }
+}
+
+// Shared by every image-generation call site (cover, batch results, batch
+// fallback, non-batch path): runs verifyIllustrationScale on a freshly
+// generated image and, on a flagged mismatch, regenerates with the
+// verifier's own issue text appended to the scene prompt as a corrective
+// instruction — up to MAX_VERIFY_RETRIES times. If it's still flagged after
+// that, ships the last attempt as-is rather than blocking the order, and
+// records it via flagIllustrationForReview so send-approval-request's email
+// can point the human reviewer at just that one image.
+const MAX_VERIFY_RETRIES = 2;
+
+async function verifyAndRetry(initialBytes, regenerate, referenceBytes, peopleInScene, storyId, key) {
+  let bytes = initialBytes;
+  for (let attempt = 0; attempt <= MAX_VERIFY_RETRIES; attempt++) {
+    const check = await verifyIllustrationScale(bytes, referenceBytes, peopleInScene);
+    if (check.ok) return bytes;
+    if (attempt === MAX_VERIFY_RETRIES) {
+      console.error(`Image ${key} still failed scale/age verification after ${MAX_VERIFY_RETRIES} retries, shipping as-is and flagging for review: ${check.issues}`);
+      await flagIllustrationForReview(storyId, key, check.issues);
+      return bytes;
+    }
+    console.log(`Image ${key} failed scale/age verification (attempt ${attempt + 1}/${MAX_VERIFY_RETRIES}): ${check.issues} — regenerating`);
+    bytes = await regenerate(check.issues);
+  }
+  return bytes;
+}
+
+// ════════════════════════════════════════════
 // GEMINI BATCH MODE (interior illustrations only — see USE_BATCH_ILLUSTRATIONS)
 // ════════════════════════════════════════════
 //
@@ -2052,7 +2266,10 @@ function buildIllustrationPromptContext(childData, freshOutline, tier) {
       const isCover = key === '0-0';
       const scenePrompt = `${styleGuide}. Scene: ${promptText} The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
       const fallbackScenePrompt = `${styleGuide}. Scene: ${name} in a quiet, joyful moment during their adventure. The main character is ${charDesc}. ${settingLine} No text or letters in the image.${characterPolicy}${companionPolicy}${isCover ? getCoverMoodPolicy() : ''}${clothingOverride}`;
-      return { scenePrompt, fallbackScenePrompt, isCover };
+      // promptText (scene-only, before characterPolicy's full cast-list text
+      // is appended) is returned so callers can detect which named people
+      // actually appear in THIS scene — see detectPeopleInScene.
+      return { scenePrompt, fallbackScenePrompt, isCover, promptText };
     },
   };
 }
@@ -2964,6 +3181,31 @@ async function saveIllustrationsToRedis(storyId, newIllustrations) {
     await redisRequest("SET", [`img:${storyId}:${key}`, url, "EX", STORY_DATA_TTL]);
   }
   console.log(`Saved ${Object.keys(newIllustrations).length} illustration URLs to Redis for ${storyId}`);
+}
+
+// Records one image that failed automatic age/size verification (see
+// verifyAndRetry) even after retries, so send-approval-request can point the
+// human reviewer at just that image instead of the whole book — the human
+// eye reviews the rare flagged exception, not every page.
+async function flagIllustrationForReview(storyId, key, issues) {
+  try {
+    await redisRequest("RPUSH", [`flaggedimages:${storyId}`, JSON.stringify({ key, issues })]);
+    await redisRequest("EXPIRE", [`flaggedimages:${storyId}`, STORY_DATA_TTL]);
+  } catch (e) {
+    console.error(`Failed to record flagged illustration ${key} for ${storyId}: ${e.message}`);
+  }
+}
+
+async function getFlaggedIllustrations(storyId) {
+  try {
+    const raw = await redisRequest("LRANGE", [`flaggedimages:${storyId}`, "0", "-1"]);
+    return (raw || []).map((s) => {
+      try { return JSON.parse(s); } catch (e) { return null; }
+    }).filter(Boolean);
+  } catch (e) {
+    console.error(`Failed to read flagged illustrations for ${storyId}: ${e.message}`);
+    return [];
+  }
 }
 
 async function getIllustrationsFromRedis(storyId) {
